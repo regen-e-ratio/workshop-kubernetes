@@ -1,0 +1,22 @@
+# Bonus: only pods labelled role=frontend may talk to echo.
+# Needs a CNI that enforces NetworkPolicy (kind >= 0.24 does; minikube needs --cni=calico).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: echo-allow-frontend
+  namespace: workshop
+spec:
+  podSelector:
+    matchLabels:
+      app: echo
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              role: frontend
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: playground
+      ports:
+        - port: 8080

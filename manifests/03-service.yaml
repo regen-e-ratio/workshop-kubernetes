@@ -1,0 +1,15 @@
+# A Service gives the pods one stable name + virtual IP and load-balances across them.
+# Inside the cluster: http://echo.workshop.svc.cluster.local (or just http://echo)
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo
+  namespace: workshop
+spec:
+  type: ClusterIP
+  selector:
+    app: echo              # traffic goes to every *ready* pod with this label
+  ports:
+    - name: http
+      port: 80             # port of the Service
+      targetPort: http     # named port on the container (8080)

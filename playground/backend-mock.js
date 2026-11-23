@@ -1,0 +1,391 @@
+// A small in-memory "cluster" simulator. Start with `npm run mock`.
+// Useful for rehearsing the talk without Docker, or when the venue Wi-Fi melts.
+// It mimics the controllers we teach: Deployment -> ReplicaSet -> Pods, Services/endpoints,
+// readiness, rolling updates, self-healing and the HPA. It is NOT a real Kubernetes.
+
+const NODES = [
+  { name: 'kind-control-plane', roles: ['control-plane'], ip: '172.18.0.2', cpuM: 4000, memMi: 7800, tainted: true },
+  { name: 'kind-worker', roles: [], ip: '172.18.0.3', cpuM: 4000, memMi: 7800 },
+  { name: 'kind-worker2', roles: [], ip: '172.18.0.4', cpuM: 4000, memMi: 7800 },
+];
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const rnd = (n) => Math.random().toString(36).slice(2, 2 + n);
+const hash = (s) => {
+  let h = 5381;
+  for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0;
+  return h.toString(36).slice(0, 9).padEnd(9, 'x');
+};
+const matches = (sel, labels) => Object.keys(sel || {}).length > 0 && Object.entries(sel).every(([k, v]) => labels[k] === v);
+const cpuToMilli = (q) => (q == null ? 0 : String(q).endsWith('m') ? parseFloat(q) : parseFloat(q) * 1000);
+const env = (c, n) => (c?.env || []).find((e) => e.name === n);
+
+class MockBackend {
+  constructor() {
+    this.namespaces = new Set(['default', 'kube-system', 'kube-public', 'kube-node-lease', 'playground']);
+    this.objs = new Map(); // kind/ns/name -> manifest
+    this.rs = new Map(); // ns/name -> {name, ns, deployment, key, template, replicas, revision, hash}
+    this.pods = new Map(); // ns/name -> sim pod
+    this.events = [];
+    this.hpaRecs = {};
+    this.ipSeq = 10;
+    this.sticky = new Map();
+    setInterval(() => this.reconcile(), 400);
+    setInterval(() => this.autoscale(), 3000);
+  }
+
+  info() {
+    return { mode: 'mock', context: 'mock-cluster (simulated)', server: 'in-memory', mock: true, inCluster: false };
+  }
+
+  event(ns, type, reason, object, message) {
+    this.events.unshift({ ns, time: new Date().toISOString(), type, reason, object, message, count: 1 });
+    this.events.length = Math.min(this.events.length, 200);
+  }
+
+  key(kind, ns, name) { return `${kind}/${ns}/${name}`; }
+  list(kind, ns) { return [...this.objs.entries()].filter(([k]) => k.startsWith(`${kind}/${ns}/`)).map(([, v]) => v); }
+
+  // ---------- API ----------
+  async apply(objs, ns) {
+    const out = [];
+    for (const o of objs) {
+      try {
+        if (!o?.kind || !o.metadata?.name) throw new Error('object needs kind and metadata.name');
+        if (o.kind === 'Namespace') {
+          this.namespaces.add(o.metadata.name);
+          out.push({ ok: true, ref: `Namespace/${o.metadata.name}`, msg: 'applied' });
+          continue;
+        }
+        const n = o.metadata.namespace || ns;
+        if (!this.namespaces.has(n)) throw new Error(`namespaces "${n}" not found`);
+        o.metadata.namespace = n;
+        if (o.kind === 'Deployment') {
+          if (!matches(o.spec?.selector?.matchLabels, o.spec?.template?.metadata?.labels || {}))
+            throw new Error('`selector` does not match template `labels`');
+          const prev = this.objs.get(this.key('Deployment', n, o.metadata.name));
+          if (o.spec.replicas == null) o.spec.replicas = prev?.spec.replicas ?? 1;
+          if (prev && this.list('HorizontalPodAutoscaler', n).some((h) => h.spec.scaleTargetRef.name === o.metadata.name)) {
+            // like real SSA with an HPA: keep the HPA-managed replica count if the YAML has the same value as before
+            if (prev.__appliedReplicas === o.spec.replicas) o.spec.replicas = prev.spec.replicas;
+          }
+          o.__appliedReplicas = o.spec.replicas;
+        }
+        if (o.kind === 'Pod') this.createPod(n, o, null);
+        this.objs.set(this.key(o.kind, n, o.metadata.name), o);
+        out.push({ ok: true, ref: `${o.kind}/${o.metadata.name}`, msg: 'applied' });
+      } catch (e) {
+        out.push({ ok: false, ref: `${o?.kind}/${o?.metadata?.name}`, msg: e.message });
+      }
+    }
+    return out;
+  }
+
+  async remove(objs, ns) {
+    const out = [];
+    for (const o of objs) {
+      const n = o.metadata?.namespace || ns;
+      if (o.kind === 'Namespace') {
+        this.namespaces.delete(o.metadata.name);
+        for (const k of [...this.objs.keys()]) if (k.split('/')[1] === o.metadata.name) this.objs.delete(k);
+        out.push({ ok: true, ref: `Namespace/${o.metadata.name}`, msg: 'deleted' });
+        continue;
+      }
+      const k = this.key(o.kind, n, o.metadata.name);
+      if (!this.objs.has(k)) {
+        out.push({ ok: false, ref: `${o.kind}/${o.metadata.name}`, msg: 'not found' });
+        continue;
+      }
+      this.objs.delete(k);
+      if (o.kind === 'Pod') this.terminate(this.pods.get(`${n}/${o.metadata.name}`));
+      out.push({ ok: true, ref: `${o.kind}/${o.metadata.name}`, msg: 'deleted' });
+    }
+    return out;
+  }
+
+  async scale(ns, name, replicas) {
+    const d = this.objs.get(this.key('Deployment', ns, name));
+    if (!d) throw new Error('deployment not found');
+    d.spec.replicas = replicas;
+    this.event(ns, 'Normal', 'ScalingReplicaSet', `Deployment/${name}`, `Scaled to ${replicas}`);
+  }
+
+  async restart(ns, name) {
+    const d = this.objs.get(this.key('Deployment', ns, name));
+    if (!d) throw new Error('deployment not found');
+    d.spec.template.metadata.annotations = { ...(d.spec.template.metadata.annotations || {}), 'kubectl.kubernetes.io/restartedAt': new Date().toISOString() };
+  }
+
+  async deletePod(ns, name) {
+    const p = this.pods.get(`${ns}/${name}`);
+    if (!p) throw new Error('pod not found');
+    this.objs.delete(this.key('Pod', ns, name));
+    this.terminate(p);
+  }
+
+  async logs(ns, name) {
+    const p = this.pods.get(`${ns}/${name}`);
+    if (!p) throw new Error('pod not found');
+    return p.logs.join('\n');
+  }
+
+  // ---------- controllers ----------
+  reconcile() {
+    const now = Date.now();
+    // Deployment controller
+    for (const [k, d] of this.objs) {
+      if (!k.startsWith('Deployment/')) continue;
+      const ns = d.metadata.namespace;
+      const key = JSON.stringify(d.spec.template);
+      const mine = [...this.rs.values()].filter((r) => r.ns === ns && r.deployment === d.metadata.name);
+      let cur = mine.find((r) => r.key === key);
+      if (!cur) {
+        const h = hash(key);
+        cur = {
+          ns, name: `${d.metadata.name}-${h}`, deployment: d.metadata.name, key,
+          template: JSON.parse(key), replicas: 0, hash: h,
+          revision: Math.max(0, ...mine.map((r) => r.revision)) + 1,
+        };
+        this.rs.set(`${ns}/${cur.name}`, cur);
+        this.event(ns, 'Normal', 'ScalingReplicaSet', `Deployment/${d.metadata.name}`, `Created new replica set ${cur.name}`);
+      }
+      const desired = d.spec.replicas;
+      const olds = mine.filter((r) => r !== cur && r.replicas > 0);
+      const oldTotal = olds.reduce((a, r) => a + r.replicas, 0);
+      const readyOf = (r) => this.podsOfRs(r).filter((p) => p.ready).length;
+      if (cur.replicas > desired) cur.replicas = desired;
+      if (oldTotal === 0) cur.replicas = desired;
+      else {
+        if (cur.replicas < desired && cur.replicas + oldTotal < desired + 1) cur.replicas++;
+        const readyAll = readyOf(cur) + olds.reduce((a, r) => a + readyOf(r), 0);
+        if (readyAll > desired || (readyOf(cur) >= desired)) {
+          const victim = olds[0];
+          victim.replicas = readyOf(cur) >= desired ? 0 : victim.replicas - 1;
+          this.event(ns, 'Normal', 'ScalingReplicaSet', `Deployment/${d.metadata.name}`, `Scaled down replica set ${victim.name} to ${victim.replicas}`);
+        }
+      }
+    }
+    // Garbage-collect ReplicaSets whose Deployment is gone
+    for (const [k, r] of this.rs) {
+      if (!this.objs.has(this.key('Deployment', r.ns, r.deployment))) {
+        r.replicas = 0;
+        if (this.podsOfRs(r).length === 0) this.rs.delete(k);
+      }
+    }
+    // ReplicaSet controller
+    for (const r of this.rs.values()) {
+      const pods = this.podsOfRs(r);
+      if (pods.length < r.replicas) {
+        for (let i = pods.length; i < r.replicas; i++) this.createPod(r.ns, { metadata: { name: `${r.name}-${rnd(5)}`, labels: { ...r.template.metadata.labels, 'pod-template-hash': r.hash } }, spec: r.template.spec }, r);
+      } else if (pods.length > r.replicas) {
+        pods.sort((a, b) => a.ready - b.ready || b.created - a.created);
+        pods.slice(0, pods.length - r.replicas).forEach((p) => this.terminate(p));
+      }
+    }
+    // kubelet: pod lifecycle
+    for (const [k, p] of this.pods) {
+      const age = now - p.created;
+      if (p.status === 'Terminating') {
+        p.ready = false;
+        if (now - p.terminatingSince > 2500) this.pods.delete(k);
+        continue;
+      }
+      if (p.status === 'Error' && now - p.crashedAt > 1500) {
+        p.status = 'Running';
+        p.started = now;
+        p.restarts++;
+        p.logs.push(`echo ${p.version} listening on :8080 as ${p.name} on ${p.node}`);
+      }
+      if (p.status === 'Pending' && age > 400) {
+        p.status = 'ContainerCreating';
+        this.event(p.ns, 'Normal', 'Scheduled', `Pod/${p.name}`, `Successfully assigned ${p.ns}/${p.name} to ${p.node}`);
+      }
+      if (p.status === 'ContainerCreating' && age > 1400) {
+        p.status = 'Running';
+        p.started = now;
+        p.ip = `10.244.${NODES.findIndex((n) => n.name === p.node)}.${this.ipSeq++ % 250 + 2}`;
+        p.logs.push(`echo ${p.version} listening on :8080 as ${p.name} on ${p.node}`);
+        this.event(p.ns, 'Normal', 'Started', `Pod/${p.name}`, 'Started container echo');
+      }
+      p.ready = p.status === 'Running' && now - p.started > 1500 && p.readyFlag;
+    }
+  }
+
+  podsOfRs(r) {
+    return [...this.pods.values()].filter((p) => p.rs === r.name && p.ns === r.ns && p.status !== 'Terminating');
+  }
+
+  createPod(ns, tpl, rs) {
+    const c = tpl.spec?.containers?.[0] || {};
+    const workers = NODES.filter((n) => !n.tainted);
+    const count = (n) => [...this.pods.values()].filter((p) => p.node === n.name && p.status !== 'Terminating').length;
+    const node = workers.sort((a, b) => count(a) - count(b))[0];
+    const cmRef = env(c, 'MESSAGE')?.valueFrom?.configMapKeyRef;
+    const cm = cmRef && this.objs.get(this.key('ConfigMap', ns, cmRef.name));
+    const p = {
+      ns, name: tpl.metadata.name, labels: tpl.metadata.labels || {}, rs: rs?.name, deployment: rs?.deployment,
+      node: node.name, created: Date.now(), status: 'Pending', ready: false, readyFlag: true, restarts: 0,
+      image: c.image, version: env(c, 'VERSION')?.value, color: env(c, 'COLOR')?.value,
+      message: cm?.data?.[cmRef.key] ?? env(c, 'MESSAGE')?.value ?? 'Hello from Kubernetes!',
+      cpuReqM: cpuToMilli(c.resources?.requests?.cpu), cpuLimM: cpuToMilli(c.resources?.limits?.cpu) || 1000,
+      busyUntil: 0, work: [], served: 0, logs: [],
+    };
+    this.pods.set(`${ns}/${p.name}`, p);
+    this.event(ns, 'Normal', 'SuccessfulCreate', rs ? `ReplicaSet/${rs.name}` : `Pod/${p.name}`, `Created pod: ${p.name}`);
+  }
+
+  terminate(p) {
+    if (!p || p.status === 'Terminating') return;
+    p.status = 'Terminating';
+    p.terminatingSince = Date.now();
+    this.event(p.ns, 'Normal', 'Killing', `Pod/${p.name}`, 'Stopping container echo');
+  }
+
+  cpuOf(p, now = Date.now()) {
+    const win = 10000;
+    p.work = p.work.filter((w) => w.end > now - win);
+    let busy = 0;
+    for (const w of p.work) busy += Math.max(0, Math.min(w.end, now) - Math.max(w.start, now - win));
+    const frac = Math.max(0, busy) / win;
+    return Math.round(2 + frac * Math.min(p.cpuLimM, 1000));
+  }
+
+  autoscale() {
+    const now = Date.now();
+    for (const [k, h] of this.objs) {
+      if (!k.startsWith('HorizontalPodAutoscaler/')) continue;
+      const ns = h.metadata.namespace;
+      const d = this.objs.get(this.key('Deployment', ns, h.spec.scaleTargetRef.name));
+      if (!d) continue;
+      const target = h.spec.metrics?.[0]?.resource?.target?.averageUtilization || 80;
+      const pods = [...this.pods.values()].filter((p) => p.ns === ns && p.deployment === d.metadata.name && p.status === 'Running' && p.cpuReqM);
+      if (!pods.length) continue;
+      const util = pods.reduce((a, p) => a + this.cpuOf(p, now) / p.cpuReqM, 0) / pods.length * 100;
+      h.__util = Math.round(util);
+      const cur = d.spec.replicas;
+      let want = Math.abs(util / target - 1) <= 0.1 ? cur : Math.ceil(pods.length * util / target);
+      want = Math.max(h.spec.minReplicas ?? 1, Math.min(h.spec.maxReplicas, want));
+      const win = (h.spec.behavior?.scaleDown?.stabilizationWindowSeconds ?? 300) * 1000;
+      const recs = (this.hpaRecs[k] ||= []);
+      recs.push({ t: now, want });
+      while (recs.length && recs[0].t < now - win) recs.shift();
+      const stabilized = want < cur ? Math.max(...recs.map((r) => r.want)) : want;
+      h.__desired = stabilized;
+      if (stabilized !== cur) {
+        d.spec.replicas = stabilized;
+        h.__lastScale = new Date().toISOString();
+        this.event(ns, 'Normal', 'SuccessfulRescale', `HorizontalPodAutoscaler/${h.metadata.name}`,
+          `New size: ${stabilized}; reason: cpu resource utilization (percentage of request) ${want > cur ? 'above' : 'below'} target`);
+      }
+    }
+  }
+
+  // ---------- read model ----------
+  async state(ns) {
+    const now = Date.now();
+    const pods = [...this.pods.values()].filter((p) => p.ns === ns);
+    const out = (p) => ({
+      name: p.name, status: p.status, phase: p.status === 'Running' ? 'Running' : 'Pending', ready: p.ready, ip: p.ip,
+      node: p.node, labels: p.labels, replicaset: p.rs, deployment: p.deployment, restarts: p.restarts,
+      created: new Date(p.created).toISOString(), image: p.image, version: p.version, color: p.color,
+      cpuReqM: p.cpuReqM, cpuLimM: p.cpuLimM,
+      usage: p.status === 'Running' ? { cpuM: this.cpuOf(p, now), memMi: 18 + Math.min(40, p.served / 200) } : undefined,
+    });
+    const services = this.list('Service', ns).map((s) => ({
+      name: s.metadata.name, type: s.spec.type || 'ClusterIP',
+      clusterIP: s.__ip || (s.__ip = `10.96.${Math.floor(Math.random() * 200)}.${Math.floor(Math.random() * 250) + 2}`),
+      ports: (s.spec.ports || []).map((p) => ({ ...p, protocol: 'TCP', targetPort: p.targetPort ?? p.port })),
+      selector: s.spec.selector || {},
+      endpoints: pods.filter((p) => matches(s.spec.selector, p.labels) && p.ip && p.status !== 'Terminating')
+        .map((p) => ({ ip: p.ip, pod: p.name, node: p.node, ready: p.ready })),
+    }));
+    return {
+      cluster: { ...this.info(), version: 'v1.33.1 (simulated)' },
+      namespaces: [...this.namespaces],
+      nodes: NODES.map((n) => {
+        const np = [...this.pods.values()].filter((p) => p.node === n.name && p.status === 'Running');
+        return { ...n, ready: true, usage: { cpuM: 120 + np.reduce((a, p) => a + this.cpuOf(p, now), 0), memMi: 900 + np.length * 20 } };
+      }),
+      pods: pods.map(out),
+      deployments: this.list('Deployment', ns).map((d) => {
+        const dp = pods.filter((p) => p.deployment === d.metadata.name && p.status !== 'Terminating');
+        const key = JSON.stringify(d.spec.template);
+        const curRs = [...this.rs.values()].find((r) => r.key === key && r.ns === ns);
+        const c = d.spec.template.spec.containers[0];
+        return {
+          name: d.metadata.name, replicas: d.spec.replicas, ready: dp.filter((p) => p.ready).length,
+          updated: dp.filter((p) => p.rs === curRs?.name).length, available: dp.filter((p) => p.ready).length,
+          selector: d.spec.selector.matchLabels, image: c.image, version: env(c, 'VERSION')?.value, color: env(c, 'COLOR')?.value,
+          strategy: d.spec.strategy?.type || 'RollingUpdate',
+        };
+      }),
+      replicasets: [...this.rs.values()].filter((r) => r.ns === ns).map((r) => ({
+        name: r.name, deployment: r.deployment, replicas: r.replicas, ready: this.podsOfRs(r).filter((p) => p.ready).length,
+        revision: String(r.revision), hash: r.hash,
+        version: env(r.template.spec.containers[0], 'VERSION')?.value, color: env(r.template.spec.containers[0], 'COLOR')?.value,
+      })),
+      services,
+      hpas: this.list('HorizontalPodAutoscaler', ns).map((h) => {
+        const d = this.objs.get(this.key('Deployment', ns, h.spec.scaleTargetRef.name));
+        return {
+          name: h.metadata.name, target: `Deployment/${h.spec.scaleTargetRef.name}`, targetName: h.spec.scaleTargetRef.name,
+          min: h.spec.minReplicas ?? 1, max: h.spec.maxReplicas,
+          current: pods.filter((p) => p.deployment === h.spec.scaleTargetRef.name && p.status === 'Running').length,
+          desired: h.__desired ?? d?.spec.replicas, cpuTarget: h.spec.metrics?.[0]?.resource?.target?.averageUtilization,
+          cpuNow: h.__util, lastScale: h.__lastScale, conditions: [],
+        };
+      }),
+      netpols: this.list('NetworkPolicy', ns).map((n) => ({ name: n.metadata.name, podSelector: n.spec.podSelector?.matchLabels || {} })),
+      configmaps: this.list('ConfigMap', ns).map((c) => ({ name: c.metadata.name, data: c.data || {} })),
+      events: this.events.filter((e) => e.ns === ns).slice(0, 60),
+      metricsAvailable: true,
+      errors: [],
+    };
+  }
+
+  // ---------- data plane ----------
+  async callService({ ns, service, path, keepAlive, worker }) {
+    const t0 = performance.now();
+    const s = this.objs.get(this.key('Service', ns, service));
+    if (!s) return { ok: false, status: 404, ms: 1, error: `services "${service}" not found` };
+    const eps = [...this.pods.values()].filter((p) => p.ns === ns && p.ready && matches(s.spec.selector, p.labels));
+    if (!eps.length) {
+      await sleep(5);
+      return { ok: false, status: 503, ms: performance.now() - t0, error: `no endpoints available for service "${service}"` };
+    }
+    let p;
+    if (keepAlive && worker != null) {
+      p = eps.find((e) => e.name === this.sticky.get(worker));
+      if (!p) { p = eps[Math.floor(Math.random() * eps.length)]; this.sticky.set(worker, p.name); }
+    } else p = eps[Math.floor(Math.random() * eps.length)];
+
+    const u = new URL(path, 'http://x');
+    const now = Date.now();
+    if (u.pathname === '/toggle-ready') {
+      p.readyFlag = !p.readyFlag;
+      return this.reply(p, t0, { ready: p.readyFlag });
+    }
+    if (u.pathname === '/crash') {
+      p.status = 'Error';
+      p.crashedAt = now;
+      p.ready = false;
+      this.event(ns, 'Warning', 'BackOff', `Pod/${p.name}`, 'Container echo exited with code 1, restarting');
+      return this.reply(p, t0, { crashing: true });
+    }
+    const workMs = u.pathname === '/work' ? Math.min(Number(u.searchParams.get('ms') || 100), 5000) : 1;
+    const wall = workMs * 1000 / Math.min(p.cpuLimM, 1000); // CPU limit throttling
+    const start = Math.max(now, p.busyUntil);
+    p.busyUntil = start + wall;
+    p.work.push({ start, end: p.busyUntil });
+    await sleep(p.busyUntil - now + 1 + Math.random() * 2);
+    p.served++;
+    return this.reply(p, t0, u.pathname === '/work' ? { workMs } : { uptimeSec: Math.round((Date.now() - p.started) / 1000) });
+  }
+
+  reply(p, t0, extra) {
+    const body = { pod: p.name, node: p.node, podIP: p.ip, version: p.version, color: p.color, message: p.message, served: p.served, ...extra };
+    return { ok: true, status: 200, ms: performance.now() - t0, pod: p.name, node: p.node, body };
+  }
+}
+
+module.exports = { MockBackend };

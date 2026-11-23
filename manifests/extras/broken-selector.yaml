@@ -1,0 +1,14 @@
+# Debugging exercise: this Service selects nothing. Why does calling it fail?
+# (Look at the endpoints in the network view, then fix the selector.)
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo-broken
+  namespace: workshop
+spec:
+  selector:
+    app: ecko
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080

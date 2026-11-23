@@ -1,0 +1,87 @@
+# The playground runs *inside* the cluster it controls, in its own namespace.
+# It authenticates to the API server with a ServiceAccount token, and RBAC
+# decides what it may do — the same mechanism every in-cluster controller uses.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: playground
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: playground
+  namespace: playground
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: playground
+rules:
+  - apiGroups: [""]
+    resources: [namespaces, nodes, pods, pods/log, services, services/proxy, endpoints, configmaps, events, serviceaccounts, persistentvolumeclaims, resourcequotas, limitranges]
+    verbs: ["*"]
+  - apiGroups: [apps]
+    resources: ["*"]
+    verbs: ["*"]
+  - apiGroups: [autoscaling, batch, networking.k8s.io, policy]
+    resources: ["*"]
+    verbs: ["*"]
+  - apiGroups: [discovery.k8s.io, metrics.k8s.io]
+    resources: ["*"]
+    verbs: [get, list, watch]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [roles, rolebindings]
+    verbs: ["*"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: playground
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: playground
+subjects:
+  - kind: ServiceAccount
+    name: playground
+    namespace: playground
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: playground
+  namespace: playground
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: playground }
+  template:
+    metadata:
+      labels: { app: playground, role: frontend }
+    spec:
+      serviceAccountName: playground
+      containers:
+        - name: playground
+          image: workshop/playground:1.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 3000
+          readinessProbe:
+            httpGet: { path: /healthz, port: 3000 }
+          resources:
+            requests: { cpu: 100m, memory: 64Mi }
+            limits: { cpu: "1", memory: 256Mi }
+---
+# NodePort 30000 is mapped to http://localhost:30000 by the kind config.
+apiVersion: v1
+kind: Service
+metadata:
+  name: playground
+  namespace: playground
+spec:
+  type: NodePort
+  selector: { app: playground }
+  ports:
+    - port: 80
+      targetPort: 3000
+      nodePort: 30000

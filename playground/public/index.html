@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>K8s Playground</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>⎈</text></svg>" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="helm">⎈</span> K8s Playground</div>
+    <div class="chips">
+      <span class="chip" id="chip-context" title="kube context">…</span>
+      <span class="chip" id="chip-mode">…</span>
+      <span class="chip" id="chip-version">…</span>
+      <span class="chip" id="chip-metrics">metrics …</span>
+    </div>
+    <label class="ns">namespace
+      <select id="ns-select"></select>
+    </label>
+  </header>
+
+  <main class="layout">
+    <!-- LEFT: guided lab + YAML editor -->
+    <section class="col col-left">
+      <div class="card">
+        <div class="card-h"><h2>Lab steps</h2><span class="muted small" id="lab-progress"></span></div>
+        <ol class="steps" id="steps"></ol>
+      </div>
+      <div class="card editor-card">
+        <div class="card-h">
+          <h2>Manifest</h2>
+          <select id="tpl-select" title="Load a template"></select>
+        </div>
+        <textarea id="yaml" spellcheck="false" placeholder="Paste or write Kubernetes YAML here…"></textarea>
+        <div class="row gap">
+          <button class="btn primary" id="btn-apply">Apply</button>
+          <button class="btn danger ghost" id="btn-delete">Delete</button>
+          <span class="muted small grow" id="apply-hint">kubectl apply -f -</span>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-h"><h2>Activity</h2><span class="muted small">kubectl equivalents</span></div>
+        <div class="activity" id="activity"></div>
+      </div>
+    </section>
+
+    <!-- CENTER: topology -->
+    <section class="col col-center">
+      <div class="card topo-card">
+        <div class="card-h">
+          <h2>Cluster</h2>
+          <div class="legend">
+            <span><i class="dot ok"></i>ready</span>
+            <span><i class="dot warn"></i>not ready</span>
+            <span><i class="dot info"></i>starting</span>
+            <span><i class="dot bad"></i>failing</span>
+            <span><i class="dot gone"></i>terminating</span>
+          </div>
+        </div>
+        <div class="topo" id="topo">
+          <svg class="wires" id="wires"></svg>
+          <div class="svc-row" id="svc-row"></div>
+          <div class="nodes" id="nodes"></div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-h"><h2>Workloads</h2></div>
+        <div id="workloads" class="workloads"></div>
+      </div>
+    </section>
+
+    <!-- RIGHT: traffic, autoscaling, events -->
+    <section class="col col-right">
+      <div class="card">
+        <div class="card-h"><h2>Traffic</h2><span class="muted small" id="traffic-route"></span></div>
+        <div class="row gap">
+          <label class="field grow">service
+            <select id="svc-select"></select>
+          </label>
+          <label class="field w90">port
+            <select id="port-select"></select>
+          </label>
+        </div>
+        <label class="field">path
+          <div class="row gap">
+            <input id="path" value="/" class="grow mono" />
+          </div>
+        </label>
+        <div class="presets" id="presets">
+          <button data-p="/">/</button>
+          <button data-p="/work?ms=150">/work?ms=150</button>
+          <button data-p="/toggle-ready" title="Flip readiness on whichever pod answers">/toggle-ready</button>
+          <button data-p="/crash" title="Crash whichever pod answers">/crash</button>
+        </div>
+        <div class="row gap">
+          <button class="btn" id="btn-send">Send 1 request</button>
+          <span class="muted small grow" id="single-status"></span>
+        </div>
+        <pre class="response" id="response">—</pre>
+
+        <div class="sub-h">Load generator</div>
+        <div class="row gap">
+          <label class="field grow">max in flight: <b id="conc-val">20</b>
+            <input type="range" id="conc" min="1" max="100" value="20" />
+          </label>
+          <label class="field w90">seconds
+            <input type="number" id="duration" min="1" max="600" value="60" />
+          </label>
+        </div>
+        <label class="field">rate limit: <b id="rps-val">off — as fast as possible</b>
+          <input type="range" id="rps" min="0" max="50" value="0" />
+        </label>
+        <div class="row gap">
+          <label class="check"><input type="checkbox" id="keepalive" /> reuse connections (keep-alive)</label>
+        </div>
+        <div class="row gap">
+          <button class="btn primary" id="btn-load">Start load</button>
+          <button class="btn ghost" id="btn-stop" disabled>Stop</button>
+        </div>
+        <div class="stats" id="load-stats"></div>
+        <div class="dist" id="dist"></div>
+        <canvas class="chart" id="chart-load" height="120"></canvas>
+      </div>
+
+      <div class="card" id="hpa-card">
+        <div class="card-h"><h2>Autoscaling</h2><span class="muted small" id="hpa-name"></span></div>
+        <div id="hpa-body" class="muted small">No HorizontalPodAutoscaler yet. Apply <code>05-hpa.yaml</code>.</div>
+        <canvas class="chart" id="chart-hpa" height="130"></canvas>
+      </div>
+
+      <div class="card">
+        <div class="card-h"><h2>Events</h2><span class="muted small">kubectl get events</span></div>
+        <div class="events" id="events"></div>
+      </div>
+    </section>
+  </main>
+
+  <aside class="drawer" id="drawer" hidden>
+    <div class="card-h">
+      <h2 id="drawer-title">Pod</h2>
+      <button class="btn ghost small" id="drawer-close">✕</button>
+    </div>
+    <div id="drawer-body"></div>
+  </aside>
+
+  <div class="toast" id="toast" hidden></div>
+  <script src="app.js"></script>
+</body>
+</html>

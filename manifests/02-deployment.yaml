@@ -1,0 +1,60 @@
+# A Deployment keeps N identical pods running and rolls out changes safely.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo
+  namespace: workshop
+  labels:
+    app: echo
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: echo            # which pods belong to this Deployment
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: echo          # must match the selector above (and the Service!)
+    spec:
+      containers:
+        - name: echo
+          image: workshop/echo:1.0
+          imagePullPolicy: IfNotPresent   # image was loaded into the cluster, not pulled
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: VERSION
+              value: "v1"
+            - name: COLOR
+              value: "#4f7cff"
+            - name: MESSAGE
+              valueFrom:
+                configMapKeyRef:
+                  name: echo-config
+                  key: MESSAGE
+            # Downward API: the pod learns its own name, node and IP
+            - name: POD_NAME
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            - name: NODE_NAME
+              valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
+            - name: POD_IP
+              valueFrom: { fieldRef: { fieldPath: status.podIP } }
+          resources:
+            requests:        # what the scheduler reserves; HPA % is relative to this
+              cpu: 100m
+              memory: 32Mi
+            limits:
+              cpu: 500m
+              memory: 128Mi
+          readinessProbe:    # not ready -> removed from Service endpoints
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 2
+          livenessProbe:     # failing -> container restarted
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 5

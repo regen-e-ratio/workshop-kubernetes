@@ -1,0 +1,8 @@
+# Configuration lives outside the image. Change it, restart pods, see the new message.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: echo-config
+  namespace: workshop
+data:
+  MESSAGE: "Hello from Kubernetes!"

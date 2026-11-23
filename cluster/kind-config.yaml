@@ -1,0 +1,16 @@
+# A 3-node local cluster: 1 control plane + 2 workers, all running as Docker containers.
+# The port mappings make NodePort services reachable on http://localhost:<port>.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: workshop
+nodes:
+  - role: control-plane
+    extraPortMappings:
+      - containerPort: 30000   # K8s Playground UI
+        hostPort: 30000
+        listenAddress: "127.0.0.1"
+      - containerPort: 30080   # echo-public NodePort service (lab step 6)
+        hostPort: 30080
+        listenAddress: "127.0.0.1"
+  - role: worker
+  - role: worker

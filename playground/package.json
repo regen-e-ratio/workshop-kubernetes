@@ -1,0 +1,15 @@
+{
+  "name": "k8s-playground",
+  "version": "1.0.0",
+  "description": "A local web playground for learning Kubernetes",
+  "main": "server.js",
+  "private": true,
+  "scripts": {
+    "start": "node server.js",
+    "mock": "node server.js --mock"
+  },
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "js-yaml": "^4.1.0"
+  }
+}
