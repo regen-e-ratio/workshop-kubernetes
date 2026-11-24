@@ -19,6 +19,7 @@
     <label class="ns">namespace
       <select id="ns-select"></select>
     </label>
+    <button class="btn danger ghost" id="btn-reset" title="Delete the namespace and everything in it, and restart the lab steps">⟲ Reset lab</button>
   </header>
 
   <main class="layout">
@@ -33,7 +34,10 @@
           <h2>Manifest</h2>
           <select id="tpl-select" title="Load a template"></select>
         </div>
-        <textarea id="yaml" spellcheck="false" placeholder="Paste or write Kubernetes YAML here…"></textarea>
+        <div class="code-editor">
+          <pre id="yaml-hl" aria-hidden="true"><code></code></pre>
+          <textarea id="yaml" wrap="off" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="Paste or write Kubernetes YAML here…"></textarea>
+        </div>
         <div class="row gap">
           <button class="btn primary" id="btn-apply">Apply</button>
           <button class="btn danger ghost" id="btn-delete">Delete</button>

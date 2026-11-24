@@ -149,6 +149,7 @@ class RealBackend {
     return {
       cluster: { ...this.info(), version: version.gitVersion },
       namespaces: items(namespaces).map((n) => n.metadata.name),
+      namespacePhase: items(namespaces).find((n) => n.metadata.name === ns)?.status?.phase || null,
       nodes: items(nodes).map((n) => ({
         name: n.metadata.name,
         roles: Object.keys(n.metadata.labels || {}).filter((l) => l.startsWith('node-role.kubernetes.io/')).map((l) => l.split('/')[1]),
@@ -239,6 +240,16 @@ class RealBackend {
       }
     }
     return out;
+  }
+
+  async reset(ns) {
+    try {
+      await this.kube.deleteNamespace(ns);
+      return { deleted: true };
+    } catch (e) {
+      if (e.status === 404) return { deleted: false };
+      throw e;
+    }
   }
 
   scale(ns, name, replicas) { return this.kube.scale(ns, name, replicas); }

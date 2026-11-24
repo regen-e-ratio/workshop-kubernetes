@@ -74,7 +74,33 @@ input[type=range] { width: 100%; accent-color: var(--accent); }
 .steps .d { color: var(--muted); font-size: 12px; display: none; }
 .steps li.active .d { display: block; }
 
-.editor-card textarea { width: 100%; min-height: 280px; resize: vertical; background: #0a0f1e; border: 1px solid var(--line); border-radius: 8px; padding: 10px; font-size: 12.5px; line-height: 1.5; color: #d5def0; tab-size: 2; }
+/* YAML editor: a transparent <textarea> on top of a highlighted <pre> with identical metrics */
+.code-editor { position: relative; }
+.code-editor textarea, .code-editor pre {
+  margin: 0; width: 100%; padding: 10px; border: 1px solid var(--line); border-radius: 8px;
+  font-family: var(--mono); font-size: 12.5px; line-height: 1.5; tab-size: 2;
+  white-space: pre; overflow-wrap: normal; letter-spacing: 0;
+}
+.code-editor pre { position: absolute; inset: 0; background: #0a0f1e; color: #d5def0; overflow: hidden; pointer-events: none; }
+.code-editor pre code { display: block; font: inherit; background: none; padding: 0; border-radius: 0; will-change: transform; }
+.code-editor textarea {
+  position: relative; z-index: 1; display: block; min-height: 300px; resize: vertical; overflow: auto;
+  background: transparent; color: transparent; caret-color: #e6ebf5;
+}
+.code-editor textarea::selection { background: #3d5a9e99; color: transparent; }
+.code-editor textarea::placeholder { color: var(--muted); }
+.code-editor textarea:focus { outline: none; border-color: #3a4a75; }
+.y-key { color: #8fb3ff; }
+.y-str { color: #9fe3b4; }
+.y-num { color: #f7b267; }
+.y-bool { color: #f38ba8; }
+.y-com { color: #6b7894; font-style: italic; }
+.y-punc { color: #7d8aa8; }
+.y-doc { color: #c792ea; }
+.y-kind { color: #ffd479; font-weight: 700; }
+.y-anchor { color: #c792ea; }
+#btn-reset { font-size: 12px; padding: 4px 10px; }
+.banner.info { background: #172447; border-color: #36509a; color: #c8d6ff; }
 #tpl-select { max-width: 200px; }
 
 .activity { font-family: var(--mono); font-size: 12px; max-height: 220px; overflow: auto; display: flex; flex-direction: column; gap: 6px; }
@@ -132,7 +158,8 @@ input[type=range] { width: 100%; accent-color: var(--accent); }
 .wire.notready { stroke: var(--warn); stroke-dasharray: 4 4; opacity: .7; }
 .wire.hot { stroke: #2ccf6e; stroke-width: 2.5; }
 .packet { fill: #6ef0a0; }
-.topo-empty { position: absolute; inset: 120px 0 auto; text-align: center; color: var(--muted); z-index: 0; }
+/* sits in the (empty) Service row, above the node boxes */
+.topo-empty { position: absolute; inset: 30px 16px auto; text-align: center; color: var(--muted); z-index: 3; }
 
 /* workloads */
 .workloads { display: flex; flex-direction: column; gap: 10px; }

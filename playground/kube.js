@@ -146,6 +146,9 @@ class Kube {
     });
   }
 
+  // `kubectl delete namespace <ns>`: everything inside is garbage-collected with it.
+  deleteNamespace(ns) { return this.request('DELETE', `/api/v1/namespaces/${ns}`); }
+
   deletePod(ns, name) { return this.request('DELETE', `/api/v1/namespaces/${ns}/pods/${name}`); }
 
   logs(ns, pod, tail = 100) {

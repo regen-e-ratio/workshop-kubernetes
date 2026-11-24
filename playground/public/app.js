@@ -72,19 +72,136 @@ function loadTemplate(name) {
   const t = S.templates.find((x) => x.name === name);
   if (!t) return;
   $('#yaml').value = t.yaml;
+  $('#yaml').scrollTop = 0;
   $('#tpl-select').value = name;
   $('#apply-hint').textContent = `kubectl apply -f manifests/${name}`;
+  renderHighlight();
 }
+
+// ---- YAML syntax highlighting (tiny, line-based; good enough for Kubernetes manifests) ----
+const isNum = (t) => /^[-+]?(\d[\d_]*(\.\d*)?([eE][-+]?\d+)?|0x[\da-fA-F]+|\.inf|\.nan)$/.test(t);
+const isBool = (t) => /^(true|false|null|~|yes|no|on|off)$/i.test(t);
+const span = (cls, t) => `<span class="${cls}">${esc(t)}</span>`;
+function scalar(t, key) {
+  const core = t.trim();
+  if (!core) return esc(t);
+  const lead = t.slice(0, t.indexOf(core)), trail = t.slice(t.indexOf(core) + core.length);
+  let cls = 'y-str';
+  if (key === 'kind' || key === 'apiVersion') cls = 'y-kind';
+  else if (isNum(core)) cls = 'y-num';
+  else if (isBool(core)) cls = 'y-bool';
+  else if (/^[&*][\w-]+$/.test(core)) cls = 'y-anchor';
+  return esc(lead) + span(cls, core) + esc(trail);
+}
+function splitComment(v) {
+  let q = null;
+  for (let i = 0; i < v.length; i++) {
+    const c = v[i];
+    if (q) { if (c === q) q = null; continue; }
+    if (c === '"' || c === "'") q = c;
+    else if (c === '#' && (i === 0 || /\s/.test(v[i - 1]))) return [v.slice(0, i), v.slice(i)];
+  }
+  return [v, ''];
+}
+const FLOW = /("(?:[^"\\]|\\.)*"?|'[^']*'?)|([{}\[\],])|([^\s{}\[\],:"'][^{}\[\],:]*?)(\s*:)(?=\s|[{}\[\],]|$)|([^{}\[\],"']+)/g;
+function value(v, key) {
+  const [body, comment] = splitComment(v);
+  let out;
+  const t = body.trim();
+  if (/^[|>][-+]?\d*$/.test(t)) out = esc(body.replace(t, '')) + span('y-punc', t);
+  else if (/^["']/.test(t) && !/^[{\[]/.test(t)) out = esc(body.slice(0, body.indexOf(t))) + span('y-str', t) + esc(body.slice(body.indexOf(t) + t.length));
+  else if (/^[{\[]/.test(t)) {
+    out = body.replace(FLOW, (m, str, punc, k, colon, plain) =>
+      str ? span('y-str', str) : punc ? span('y-punc', punc) : k ? span('y-key', k) + span('y-punc', colon) : scalar(plain));
+  } else out = scalar(body, key);
+  return out + (comment ? span('y-com', comment) : '');
+}
+function highlightYaml(text) {
+  let block = -1; // indentation of an open | or > block scalar
+  return text.split('\n').map((line) => {
+    const indent = line.match(/^\s*/)[0].length;
+    if (block >= 0) {
+      if (line.trim() === '' || indent > block) return span('y-str', line);
+      block = -1;
+    }
+    if (/^(---|\.\.\.)(\s|$)/.test(line)) return span('y-doc', line);
+    const m = line.match(/^(\s*)((?:-(?:\s+|$))*)(.*)$/);
+    const [, sp, dashes, rest] = m;
+    let out = esc(sp) + (dashes ? span('y-punc', dashes) : '');
+    if (rest.startsWith('#')) return out + span('y-com', rest);
+    const kv = rest.match(/^("[^"]*"|'[^']*'|[^\s#'"{\[][^:#]*?)(\s*:)(\s+|$)(.*)$/);
+    if (kv) {
+      const [, k, colon, gap, v] = kv;
+      if (/^[|>][-+]?\d*\s*(#.*)?$/.test(v.trim())) block = indent + dashes.length;
+      return out + span('y-key', k) + span('y-punc', colon) + esc(gap) + value(v, k);
+    }
+    return out + value(rest);
+  }).join('\n');
+}
+function renderHighlight() {
+  const ta = $('#yaml');
+  // trailing newline needs a character after it, or the last empty line has no height
+  $('#yaml-hl code').innerHTML = highlightYaml(ta.value) + '\n ';
+  syncHighlightScroll();
+}
+function syncHighlightScroll() {
+  const ta = $('#yaml');
+  $('#yaml-hl code').style.transform = `translate(${-ta.scrollLeft}px, ${-ta.scrollTop}px)`;
+}
+$('#yaml').addEventListener('scroll', syncHighlightScroll);
+new ResizeObserver(syncHighlightScroll).observe($('#yaml'));
 $('#tpl-select').addEventListener('change', (e) => e.target.value && loadTemplate(e.target.value));
 $('#yaml').addEventListener('keydown', (e) => {
   if (e.key === 'Tab') {
     e.preventDefault();
     const ta = e.target, s = ta.selectionStart;
     ta.setRangeText('  ', s, ta.selectionEnd, 'end');
+    renderHighlight();
   }
   if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') applyYaml();
 });
-$('#yaml').addEventListener('input', () => ($('#apply-hint').textContent = 'kubectl apply -f -'));
+$('#yaml').addEventListener('input', () => {
+  $('#apply-hint').textContent = 'kubectl apply -f -';
+  renderHighlight();
+});
+
+// ---------------- reset ----------------
+// Two clicks (arm, then confirm) instead of a browser confirm() dialog.
+let resetArmedAt = 0;
+let resetTimer;
+const RESET_LABEL = '⟲ Reset lab';
+$('#btn-reset').addEventListener('click', async () => {
+  const btn = $('#btn-reset');
+  if (Date.now() - resetArmedAt > 4000) {
+    resetArmedAt = Date.now();
+    btn.textContent = `Click again to delete “${S.ns}”`;
+    clearTimeout(resetTimer);
+    resetTimer = setTimeout(() => (btn.textContent = RESET_LABEL), 4000);
+    return;
+  }
+  resetArmedAt = 0;
+  clearTimeout(resetTimer);
+  btn.textContent = RESET_LABEL;
+  const ns = S.ns;
+  try {
+    const r = await api('POST', '/api/reset', { ns });
+    activity(`kubectl delete namespace ${ns}`, r.deleted ? `namespace "${ns}" deleted` : `namespace "${ns}" did not exist`);
+    S.sentOnce = false;
+    S.killedPod = false;
+    S.stepIdx = 0;
+    localStorageSet('step', 0);
+    S.hpaHistory = [];
+    S.drawerPod = null;
+    $('#drawer').hidden = true;
+    $('#response').textContent = '—';
+    $('#single-status').textContent = '';
+    loadTemplate('00-namespace.yaml');
+    toast(r.deleted ? `Deleting namespace ${ns} and everything in it…` : `Nothing to delete in ${ns}; lab steps restarted`);
+    refresh();
+  } catch (e) {
+    toast(e.message, true);
+  }
+});
 
 async function applyYaml(del = false) {
   const yaml = $('#yaml').value;
@@ -381,6 +498,7 @@ function renderWorkloads(s) {
   if (s.netpols.length) extras.push(`<div class="tags"><span class="muted small">NetworkPolicies:</span>${s.netpols.map((n) => `<span class="tag">${esc(n.name)} → ${esc(Object.entries(n.podSelector).map(([k, v]) => `${k}=${v}`).join(','))}</span>`).join('')}</div>`);
   const bare = s.pods.filter((p) => !p.replicaset);
   if (bare.length) extras.push(`<div class="tags"><span class="muted small">Bare pods (no controller — nobody recreates them):</span>${bare.map((p) => `<span class="tag">${esc(p.name)}</span>`).join('')}</div>`);
+  if (s.namespacePhase === 'Terminating') extras.push(`<div class="banner info">Namespace <code>${esc(S.ns)}</code> is being deleted. Kubernetes removes everything inside it first; this takes a few seconds. Wait until it is gone before applying <code>00-namespace.yaml</code> again.</div>`);
   if (s.errors?.length) extras.push(`<div class="banner">${s.errors.map(esc).join('<br>')}</div>`);
   if (!s.metricsAvailable) extras.push(`<div class="banner">metrics-server is not installed, so CPU bars and the HPA have no data. Re-run the setup script, or see README.</div>`);
   $('#workloads').innerHTML = parts.join('') + extras.join('') || '<span class="muted small">No Deployments in this namespace yet.</span>';

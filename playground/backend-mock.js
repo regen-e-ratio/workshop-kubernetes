@@ -23,6 +23,7 @@ const env = (c, n) => (c?.env || []).find((e) => e.name === n);
 class MockBackend {
   constructor() {
     this.namespaces = new Set(['default', 'kube-system', 'kube-public', 'kube-node-lease', 'playground']);
+    this.terminating = new Set(); // namespaces being deleted
     this.objs = new Map(); // kind/ns/name -> manifest
     this.rs = new Map(); // ns/name -> {name, ns, deployment, key, template, replicas, revision, hash}
     this.pods = new Map(); // ns/name -> sim pod
@@ -59,6 +60,7 @@ class MockBackend {
         }
         const n = o.metadata.namespace || ns;
         if (!this.namespaces.has(n)) throw new Error(`namespaces "${n}" not found`);
+        if (this.terminating.has(n)) throw new Error(`unable to create new content in namespace ${n} because it is being terminated`);
         o.metadata.namespace = n;
         if (o.kind === 'Deployment') {
           if (!matches(o.spec?.selector?.matchLabels, o.spec?.template?.metadata?.labels || {}))
@@ -101,6 +103,23 @@ class MockBackend {
       out.push({ ok: true, ref: `${o.kind}/${o.metadata.name}`, msg: 'deleted' });
     }
     return out;
+  }
+
+  // Like deleting a namespace: everything in it goes, then the namespace itself.
+  async reset(ns) {
+    if (!this.namespaces.has(ns)) return { deleted: false };
+    this.terminating.add(ns);
+    for (const k of [...this.objs.keys()]) if (k.split('/')[1] === ns) this.objs.delete(k);
+    for (const [k, r] of this.rs) if (r.ns === ns) this.rs.delete(k);
+    for (const p of this.pods.values()) if (p.ns === ns) this.terminate(p);
+    delete this.hpaRecs;
+    this.hpaRecs = {};
+    setTimeout(() => {
+      this.namespaces.delete(ns);
+      this.terminating.delete(ns);
+      this.events = this.events.filter((e) => e.ns !== ns);
+    }, 3500);
+    return { deleted: true };
   }
 
   async scale(ns, name, replicas) {
@@ -302,6 +321,7 @@ class MockBackend {
     return {
       cluster: { ...this.info(), version: 'v1.33.1 (simulated)' },
       namespaces: [...this.namespaces],
+      namespacePhase: this.terminating.has(ns) ? 'Terminating' : this.namespaces.has(ns) ? 'Active' : null,
       nodes: NODES.map((n) => {
         const np = [...this.pods.values()].filter((p) => p.node === n.name && p.status === 'Running');
         return { ...n, ready: true, usage: { cpuM: 120 + np.reduce((a, p) => a + this.cpuOf(p, now), 0), memMi: 900 + np.length * 20 } };

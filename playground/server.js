@@ -134,6 +134,9 @@ function templates() {
   return walk(MANIFESTS).map((t) => ({ name: t.name, yaml: fs.readFileSync(t.file, 'utf8') }));
 }
 
+// Namespaces the Reset button must never delete.
+const PROTECTED_NS = new Set(['default', 'kube-system', 'kube-public', 'kube-node-lease', 'local-path-storage', 'playground']);
+
 const routes = {
   'GET /api/info': async () => backend.info(),
   'GET /api/state': async (req, url) => ({ ...(await backend.state(url.searchParams.get('ns') || 'workshop')), load: jobView(job), hits: hitsView() }),
@@ -148,6 +151,18 @@ const routes = {
     const r = await backend.callService(b);
     recordHit(r);
     return r;
+  },
+  'POST /api/reset': async (req, url, b) => {
+    const ns = b.ns || 'workshop';
+    if (PROTECTED_NS.has(ns)) {
+      const e = new Error(`Refusing to delete the system namespace "${ns}"`);
+      e.status = 400;
+      throw e;
+    }
+    if (job) job.running = false;
+    job = null;
+    recentHits.length = 0;
+    return { ns, ...(await backend.reset(ns)) };
   },
   'POST /api/load': async (req, url, b) => jobView(startLoad(b)),
   'POST /api/load/stop': async () => {
