@@ -194,21 +194,51 @@ const STEPS = [
     watch: 'Under Workloads: the new ReplicaSet (rev 2+) grows while the old one shrinks. Undo with kubectl rollout undo deployment/echo -n workshop.',
   },
   {
-    chapter: 'Scale', title: 'Autoscale with an HPA', file: '05-hpa.yaml', unlock: ['hpa'],
-    intro: `<p>A <b>HorizontalPodAutoscaler</b> edits <code>replicas</code> for you based on CPU, measured as a percentage of <code>resources.requests.cpu</code>.</p>
-      <p>Apply it. It first scales echo down to 1 idle pod. Then press <b>Use the autoscaling test</b> in the Traffic panel and <b>Start load</b>. One pod can’t keep up, so latency climbs, the HPA adds pods, and latency falls.</p>`,
+    chapter: 'Scale', title: 'Define an SLO', file: '07-slo.yaml', unlock: ['slo'],
+    intro: `<p>An <b>SLO</b> (service level objective) is a measurable promise about a service. Ours: <i>95% of requests to echo are answered within 500 ms, and at most 1% fail, judged over the last 30 seconds.</i></p>
+      <p>It’s configuration, so it’s YAML. Apply it: the <b>SLO</b> panel appears and judges every load test against it from now on.</p>`,
+    tasks: [{ t: 'Apply the SLO', ok: (s) => !!s.slo }],
+    notes: [
+      { re: /^\s+service:/, t: '<b>service</b>: which Service the promise is about.' },
+      { re: /latencyPercentile:/, t: '<b>latencyPercentile: 95</b>: look at the 95th percentile (p95), not the average. Averages hide the slow requests users notice.' },
+      { re: /latencyThresholdMs:/, t: '<b>latencyThresholdMs: 500</b>: p95 must stay at or under 500 ms.' },
+      { re: /maxErrorRatePercent:/, t: '<b>maxErrorRatePercent: 1</b>: at most 1% of requests may fail.' },
+      { re: /windowSeconds:/, t: '<b>windowSeconds: 30</b>: judged over a rolling 30-second window. Real SLOs use days or weeks; 30 s keeps the lab fast.' },
+    ],
+    watch: 'Nothing changes in the cluster: like any ConfigMap it is just stored data. The playground reads it and does the judging.',
+  },
+  {
+    chapter: 'Scale', title: 'Break the SLO with fixed replicas', file: '02-deployment.yaml',
+    intro: `<p>First, no autoscaling. Pretend you sized echo for a quiet day: set <code>replicas: 1</code> and apply. (If you created an HPA earlier, delete it first: open <code>05-hpa.yaml</code> and press Delete.)</p>
+      <p>Then in Traffic press <b>Use the SLO load test</b> and <b>Start load</b>: 8 requests/s, each needing 100 ms of CPU. The pod is capped at half a CPU, so it can serve about 5 per second. Requests queue up, p95 climbs past 500 ms and the SLO turns red. Once it’s red, press <b>Stop</b>.</p>`,
+    tasks: [
+      { t: 'Set replicas to 1 and apply, with no HPA', ok: (s) => dep(s)?.replicas === 1 && s.hpas.length === 0 },
+      { t: 'Run the SLO load test', ok: () => !!S.flags.sloLoad },
+      { t: 'The SLO is violated', ok: () => !!S.flags.sloBroken },
+    ],
+    notes: [
+      { re: /^\s+replicas:/, t: '<b>replicas: 1</b>: a fixed capacity. However busy it gets, Kubernetes keeps exactly one pod.' },
+      { re: /^\s+limits:/, t: '<b>limits.cpu: 500m</b>: each pod may use at most half a CPU. That caps one pod at about 5 of these requests per second.' },
+    ],
+    watch: 'In the SLO panel the p95 line climbs over the dashed 500 ms line, and “still waiting” requests pile up. The pod’s CPU bar is pinned at its limit.',
+  },
+  {
+    chapter: 'Scale', title: 'Meet the SLO with an HPA', file: '05-hpa.yaml', unlock: ['hpa'],
+    intro: `<p>Same load, but now a <b>HorizontalPodAutoscaler</b> chooses <code>replicas</code>, based on CPU measured as a percentage of <code>resources.requests.cpu</code>.</p>
+      <p>Apply the HPA, then start the <b>SLO load test</b> again. Usually it starts the same way, with 1 pod and latency climbing. Then CPU passes the 50% target, the HPA adds pods, the queue drains and the SLO turns green. (If the pod was still busy from the last test, the HPA may add pods before the load even starts, and the SLO stays green throughout.) Compare both runs at the bottom of the SLO panel.</p>`,
     tasks: [
       { t: 'Apply the HPA', ok: (s) => s.hpas.length > 0 },
-      { t: 'Start the autoscaling load test', ok: (s) => !!(s.load?.running && /work/.test(s.load.opts.path)) || !!S.flags.hpaLoad },
+      { t: 'Run the SLO load test with the HPA', ok: () => !!S.flags.sloLoadHpa },
       { t: 'The HPA scaled echo past 3 pods', ok: (s) => s.hpas.some((h) => h.current > 3) },
+      { t: 'The SLO is met again', ok: () => !!S.flags.sloFixed },
     ],
     notes: [
       { re: /scaleTargetRef:/, t: '<b>scaleTargetRef</b>: the Deployment whose <code>replicas</code> the HPA will change.' },
-      { re: /minReplicas:/, t: '<b>minReplicas / maxReplicas</b>: the range it may choose from.' },
-      { re: /averageUtilization:/, t: '<b>averageUtilization: 50</b>: aim for 50% of the 100m CPU request per pod.' },
+      { re: /minReplicas:/, t: '<b>minReplicas / maxReplicas</b>: the range it may choose from. Ten pods can serve about 50 of these requests per second.' },
+      { re: /averageUtilization:/, t: '<b>averageUtilization: 50</b>: aim for 50% of the 100m CPU request per pod, leaving headroom before latency suffers.' },
       { re: /stabilizationWindowSeconds:/, t: '<b>stabilizationWindowSeconds</b>: wait this long before scaling <i>down</i>, to avoid flapping (default 300 s).' },
     ],
-    watch: 'Autoscaling chart: CPU (orange) rises above the dashed target, then pods (green) step up. Metrics lag 15–60 s on a real cluster.',
+    watch: 'Autoscaling chart: CPU (orange) rises above the dashed target, then pods (green) step up. Metrics lag 15–60 s on a real cluster, which is why the SLO is broken for a while first.',
   },
   {
     chapter: 'Bonus', title: 'Debug a broken Service', file: 'extras/broken-selector.yaml', unlock: ['all'],
@@ -628,12 +658,14 @@ async function refresh() {
 function render() {
   const s = S.state;
   const l = s.load;
-  if (l && l.done > 100) { flag('loadRan'); if (l.opts.keepAlive) flag('keepAliveRan'); if (/work/.test(l.opts.path) && l.opts.rps) flag('hpaLoad'); }
+  if (l && l.done > 100) { flag('loadRan'); if (l.opts.keepAlive) flag('keepAliveRan'); }
+  trackSlo(s);
   renderHeader(s);
   renderTopology(s);
   if (has('workloads')) renderWorkloads(s);
   if (has('request')) renderTrafficTargets(s);
   if (has('load')) renderLoad(l);
+  if (has('slo')) renderSlo(s);
   if (has('hpa')) renderHpa(s);
   if (has('events')) renderEvents(s);
   renderStepCard();
@@ -943,13 +975,15 @@ $('#btn-send').addEventListener('click', async () => {
   }
 });
 
-$('#btn-hpa-preset').addEventListener('click', () => {
+$('#btn-slo-preset').addEventListener('click', () => {
+  $('#svc-select').value = S.selectedSvc = S.state?.slo?.cfg?.service || 'echo';
+  renderPorts();
   $('#path').value = '/work?ms=100';
   $('#conc').value = 50; $('#conc-val').textContent = '50';
   $('#rps').value = 8; $('#rps-val').textContent = '8 req/s';
   $('#duration').value = 180;
   $('#keepalive').checked = false;
-  toast('Load test set: /work?ms=100 at 8 req/s for 180 s. Press Start load.');
+  toast('SLO load test set: /work?ms=100 at 8 req/s for 180 s. Press Start load.');
 });
 $('#btn-load').addEventListener('click', async () => {
   const t = target();
@@ -1015,6 +1049,102 @@ function drawLoadChart(l) {
   g.fillStyle = '#7d95e0'; g.fillText(`${maxR} req/s`, 2, pad.t);
   g.fillStyle = '#f59e0b'; g.fillText(`${maxL}ms`, w - pad.r + 2, pad.t);
   g.fillStyle = '#8b97b3'; g.fillText('bars: req/s   line: avg latency', pad.l, h - 2);
+}
+
+// ======================================================================
+// SLO: judged by the server against the echo-slo ConfigMap
+// ======================================================================
+const SLO_LOAD = (l) => l && /\/work/.test(l.opts.path) && l.opts.rps > 0;
+S.runs = store.get('runs', []);
+function trackSlo(s) {
+  const slo = s.slo, l = s.load;
+  if (!slo || !l || l.opts.service !== slo.cfg.service) return;
+  const hpa = s.hpas.length > 0;
+  if (SLO_LOAD(l) && l.done > 20) flag(hpa ? 'sloLoadHpa' : 'sloLoad');
+  if (slo.running && slo.status === 'violated' && !hpa && slo.elapsed >= slo.cfg.windowSec / 2) flag('sloBroken');
+  if (slo.running && slo.status === 'met' && hpa && (s.hpas[0].current || 0) > 1 && S.flags.sloLoadHpa) flag('sloFixed');
+  // remember each load test's outcome, to compare runs side by side
+  if (slo.status === 'collecting' && !slo.history.length) return;
+  if (!l.running) return; // a run's record freezes when its load stops (changes after that aren't part of it)
+  const pods = s.pods.filter((p) => p.deployment === slo.cfg.service && p.ready).length;
+  let run = S.runs.find((r) => r.id === l.id);
+  if (!run) { run = { id: l.id, path: l.opts.path, rps: l.opts.rps, hpa, minPods: pods, maxPods: pods }; S.runs.unshift(run); S.runs = S.runs.slice(0, 6); }
+  run.hpa = run.hpa || hpa;
+  run.maxPods = Math.max(run.maxPods, pods);
+  run.minPods = Math.min(run.minPods, pods || run.minPods);
+  run.metPct = slo.metPct;
+  run.end = slo.status;
+  run.worstP = Math.max(run.worstP || 0, slo.current?.p || 0);
+  run.secs = slo.elapsed;
+  store.set('runs', S.runs);
+}
+
+function renderSlo(s) {
+  const slo = s.slo;
+  if (!slo) {
+    $('#slo-name').textContent = '';
+    $('#slo-def').innerHTML = `No SLO yet. Apply <code>07-slo.yaml</code>.`;
+    $('#slo-status').innerHTML = '';
+    $('#slo-runs').innerHTML = '';
+    $('#chart-slo').style.display = 'none';
+    return;
+  }
+  const c = slo.cfg;
+  $('#slo-name').textContent = `ConfigMap/${c.name}`;
+  $('#slo-def').innerHTML = `Service <code>${esc(c.service)}</code>: <b>p${c.percentile} ≤ ${c.thresholdMs} ms</b> and <b>errors ≤ ${c.maxErrorPct}%</b>, over the last <b>${c.windowSec} s</b>.`;
+  const label = { met: 'SLO MET', violated: 'SLO VIOLATED', collecting: 'MEASURING…', idle: 'NO LOAD', 'other-service': 'NOT MEASURED' }[slo.status];
+  const cur = slo.current;
+  let nums;
+  if (slo.status === 'idle') nums = 'Start a load test against this Service to measure it.';
+  else if (slo.status === 'other-service') nums = `The current load test isn’t hitting <code>${esc(c.service)}</code>.`;
+  else if (!cur) nums = 'Collecting the first requests…';
+  else nums = `p${c.percentile} now: <b class="${cur.p > c.thresholdMs ? 'bad' : ''}">${cur.p ?? '—'} ms</b> (target ≤ ${c.thresholdMs})<br>errors: <b class="${cur.errPct > c.maxErrorPct ? 'bad' : ''}">${cur.errPct}%</b> (target ≤ ${c.maxErrorPct}%)${cur.waiting ? ` · <b class="bad">${cur.waiting}</b> requests still waiting` : ''}<br>${slo.running ? '● load running' : '■ load finished'} · met ${slo.metPct ?? 0}% of the time so far`;
+  $('#slo-status').innerHTML = `<div class="slo-badge ${slo.status}">${label}</div><div class="slo-nums">${nums}</div>`;
+  $('#chart-slo').style.display = slo.history.length ? '' : 'none';
+  drawSloChart(slo);
+  $('#slo-runs').innerHTML = S.runs.length ? `<div class="h">Load tests compared</div>` + S.runs.map((r) => `
+    <div class="slo-run"><span class="dot ${r.end === 'met' ? 'ok' : r.end === 'violated' ? 'bad' : 'info'}"></span>
+      <span>${r.hpa ? `<b>with HPA</b> · ${r.minPods}→${r.maxPods} pods` : `<b>fixed replicas</b> · ${r.maxPods} pod${r.maxPods === 1 ? '' : 's'}`} · ${r.secs ?? 0} s · worst p${c.percentile} ${r.worstP ? (r.worstP / 1000).toFixed(1) + ' s' : '—'}</span>
+      <span class="verdict ${r.end}">${r.end === 'met' ? 'ends MET' : r.end === 'violated' ? 'ends VIOLATED' : '…'} · ${r.metPct ?? 0}% met</span></div>`).join('') : '';
+}
+
+function drawSloChart(slo) {
+  const cv = $('#chart-slo');
+  if (!cv.clientWidth || !slo.history.length) return;
+  const { g, w, h } = setupCanvas(cv);
+  const pad = { l: 44, r: 10, t: 12, b: 24 };
+  const hist = slo.history;
+  const thr = slo.cfg.thresholdMs;
+  // log scale, so 100 ms and 30 s both fit
+  const maxV = Math.max(thr * 4, ...hist.map((p) => p.p || 0));
+  const lo = Math.log10(20), hi = Math.log10(maxV * 1.2);
+  const y = (v) => h - pad.b - ((Math.log10(Math.max(20, v)) - lo) / (hi - lo)) * (h - pad.t - pad.b);
+  const t0 = hist[0].t, t1 = Math.max(hist[hist.length - 1].t, t0 + 30);
+  const x = (t) => pad.l + ((t - t0) / (t1 - t0)) * (w - pad.l - pad.r);
+  // gridlines
+  g.strokeStyle = '#ffffff10'; g.fillStyle = '#6b7894';
+  for (const v of [100, 1000, 10000, 100000]) {
+    if (v > maxV * 1.2) break;
+    g.beginPath(); g.moveTo(pad.l, y(v)); g.lineTo(w - pad.r, y(v)); g.stroke();
+    g.fillText(v >= 1000 ? `${v / 1000}s` : `${v}ms`, 4, y(v) + 3);
+  }
+  // red/green verdict strip
+  hist.forEach((p, i) => {
+    const xa = x(p.t), xb = i + 1 < hist.length ? x(hist[i + 1].t) : w - pad.r;
+    g.fillStyle = p.met ? '#22c55e' : '#ef4444';
+    g.fillRect(xa, h - pad.b + 6, Math.max(1, xb - xa), 5);
+  });
+  // threshold
+  g.strokeStyle = '#ffffffaa'; g.setLineDash([5, 4]); g.beginPath(); g.moveTo(pad.l, y(thr)); g.lineTo(w - pad.r, y(thr)); g.stroke(); g.setLineDash([]);
+  g.fillStyle = '#e6ebf5'; g.fillText(`SLO ${thr}ms`, w - pad.r - 64, y(thr) - 4);
+  // p95 line, coloured by verdict
+  for (let i = 1; i < hist.length; i++) {
+    g.strokeStyle = hist[i].met ? '#22c55e' : '#ef4444';
+    g.lineWidth = 2;
+    g.beginPath(); g.moveTo(x(hist[i - 1].t), y(hist[i - 1].p || 20)); g.lineTo(x(hist[i].t), y(hist[i].p || 20)); g.stroke();
+  }
+  g.fillStyle = '#8b97b3';
+  g.fillText(`p${slo.cfg.percentile} latency over a rolling ${slo.cfg.windowSec}s window · seconds since the load started (${t1}s)`, pad.l, h - 2);
 }
 
 // ======================================================================
@@ -1103,8 +1233,8 @@ $('#btn-reset').addEventListener('click', async () => {
     $('#activity').innerHTML = '';
     activity(`kubectl delete namespace ${S.ns}`, r.deleted ? `namespace "${S.ns}" deleted` : `namespace "${S.ns}" did not exist`);
     // a status poll already in flight still describes the old namespace: don't let it re-tick steps
-    Object.assign(S, { buf: {}, applied: {}, flags: {}, maxStep: 0, hpaHistory: [], drawerPod: null, ignoreTicksUntil: Date.now() + 4000 });
-    ['buf', 'applied', 'flags', 'seenFeatures'].forEach((k) => store.set(k, k === 'seenFeatures' ? [] : {}));
+    Object.assign(S, { buf: {}, applied: {}, flags: {}, runs: [], maxStep: 0, hpaHistory: [], drawerPod: null, ignoreTicksUntil: Date.now() + 4000 });
+    ['buf', 'applied', 'flags', 'seenFeatures', 'runs'].forEach((k) => store.set(k, ['seenFeatures', 'runs'].includes(k) ? [] : {}));
     seenFeatures.clear();
     store.set('maxStep', 0);
     $('#drawer').hidden = true;

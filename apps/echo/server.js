@@ -23,16 +23,38 @@ let served = 0;
 let ready = true;
 let shuttingDown = false;
 
-// Burn `ms` milliseconds of *CPU time* (not wall-clock time). Under a CPU limit the
-// kernel throttles the container, so the same work takes longer, and an overloaded
-// pod really does get slower. That is what makes the autoscaling demo visible.
-function burn(ms) {
+// CPU work runs on a worker thread, one request at a time, in arrival order.
+// The main thread only does HTTP, so health probes are answered instantly even when the
+// pod is overloaded. (If the CPU work ran on the main thread, an overloaded pod would
+// fail its liveness probe and be restarted mid-overload: a real production failure mode,
+// but not the lesson of the SLO steps.)
+//
+// Each job burns `ms` milliseconds of *CPU time*, not wall-clock time. Under a CPU limit
+// the kernel throttles the container, so a job takes longer, the queue grows, and an
+// overloaded pod really does get slower. That is what makes autoscaling visible.
+const { Worker } = require('worker_threads');
+const WORKER_CODE = `
+  const { parentPort } = require('worker_threads');
   const cpu = () => { const u = process.cpuUsage(); return (u.user + u.system) / 1000; };
-  const end = cpu() + ms;
-  let x = 0;
-  while (cpu() < end) for (let i = 0; i < 2000; i++) x += Math.sqrt(i);
-  return x;
+  parentPort.on('message', ({ id, ms }) => {
+    const end = cpu() + ms;
+    let x = 0;
+    while (cpu() < end) for (let i = 0; i < 2000; i++) x += Math.sqrt(i);
+    parentPort.postMessage({ id, x });
+  });`;
+const worker = new Worker(WORKER_CODE, { eval: true });
+const pending = new Map();
+let jobId = 0;
+worker.on('message', ({ id }) => { pending.get(id)?.(); pending.delete(id); });
+worker.on('error', (e) => { console.error('worker failed', e); process.exit(1); });
+function burn(ms) {
+  return new Promise((resolve) => {
+    const id = ++jobId;
+    pending.set(id, resolve);
+    worker.postMessage({ id, ms });
+  });
 }
+const queued = () => pending.size;
 
 function send(res, code, body) {
   const json = JSON.stringify(body);
@@ -59,9 +81,10 @@ const server = http.createServer((req, res) => {
       return setTimeout(() => process.exit(1), 100);
     case '/work': {
       const ms = Math.min(Number(url.searchParams.get('ms') || 100), 5000);
-      burn(ms);
-      served++;
-      return send(res, 200, { ...info, served, workMs: ms, tookMs: Date.now() - t0 });
+      return burn(ms).then(() => {
+        served++;
+        send(res, 200, { ...info, served, workMs: ms, tookMs: Date.now() - t0, queued: queued() });
+      });
     }
     default:
       served++;

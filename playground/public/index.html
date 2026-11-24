@@ -148,12 +148,20 @@
           <div class="row gap">
             <button class="btn primary" id="btn-load">Start load</button>
             <button class="btn ghost" id="btn-stop" disabled>Stop</button>
-            <button class="btn ghost gated" data-feature="hpa" id="btn-hpa-preset" hidden title="/work?ms=100 at 8 req/s for 180 s">Use the autoscaling test</button>
+            <button class="btn ghost gated" data-feature="slo" id="btn-slo-preset" hidden title="/work?ms=100 at 8 req/s for 180 s">Use the SLO load test</button>
           </div>
           <div class="stats" id="load-stats"></div>
           <div class="dist" id="dist"></div>
           <canvas class="chart" id="chart-load" height="120"></canvas>
         </div>
+      </div>
+
+      <div class="card gated slo-card" data-feature="slo" hidden>
+        <div class="card-h"><h2>SLO</h2><span class="muted small" id="slo-name"></span></div>
+        <div class="slo-def" id="slo-def"></div>
+        <div class="slo-status" id="slo-status"></div>
+        <canvas class="chart" id="chart-slo" height="150"></canvas>
+        <div class="slo-runs" id="slo-runs"></div>
       </div>
 
       <div class="card gated" data-feature="hpa" hidden>

@@ -283,3 +283,23 @@ input[type=range] { width: 100%; accent-color: var(--accent); }
 .toast { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); background: #1e2a4d; border: 1px solid #36509a; border-radius: 8px; padding: 8px 14px; z-index: 30; box-shadow: 0 8px 30px #0008; }
 .toast.err { border-color: var(--bad); background: #3a1620; }
 .banner { background: #3a2a0c; border: 1px solid #6b4d12; color: #fcd77d; border-radius: 8px; padding: 8px 10px; font-size: 12px; }
+
+/* ---------- SLO ---------- */
+.slo-card { border-color: #2c3d6e; }
+.slo-def { font-size: 13px; color: #cfd7e8; line-height: 1.5; }
+.slo-def b { color: #fff; }
+.slo-status { display: grid; grid-template-columns: auto 1fr; gap: 12px; align-items: center; }
+.slo-badge { font-weight: 800; letter-spacing: .06em; font-size: 15px; padding: 8px 14px; border-radius: 8px; text-align: center; min-width: 120px; }
+.slo-badge.met { background: #123d26; color: #7ef0a8; border: 1px solid #1f7a45; }
+.slo-badge.violated { background: #3a1620; color: #fca5a5; border: 1px solid #7a2333; animation: alarm 1.6s ease-in-out infinite; }
+.slo-badge.collecting, .slo-badge.idle, .slo-badge.other-service { background: var(--panel-2); color: var(--muted); border: 1px solid var(--line); }
+@keyframes alarm { 50% { box-shadow: 0 0 0 4px #ef444433; } }
+.slo-nums { font-size: 12.5px; color: var(--muted); line-height: 1.5; }
+.slo-nums b { color: var(--text); font-family: var(--mono); }
+.slo-nums .bad { color: #fca5a5; }
+.slo-runs { display: flex; flex-direction: column; gap: 4px; }
+.slo-runs .h { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin-top: 4px; }
+.slo-run { display: grid; grid-template-columns: 14px 1fr auto; gap: 8px; align-items: center; font-size: 12.5px; padding: 5px 8px; border-radius: 7px; background: #0e1529; border: 1px solid var(--line); }
+.slo-run .verdict { font-family: var(--mono); font-weight: 700; }
+.slo-run .verdict.met { color: #7ef0a8; }
+.slo-run .verdict.violated { color: #fca5a5; }

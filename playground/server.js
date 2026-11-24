@@ -45,14 +45,16 @@ function startLoad(opts) {
     perPod: {},
     latencies: [],
     timeline: [], // per-second buckets
+    inflight: new Map(), // request id -> start time (requests still waiting for an answer)
     lastError: null,
   };
+  let seq = 0;
   job = j;
   const total = opts.total || Infinity;
   const until = opts.durationSec ? Date.now() + opts.durationSec * 1000 : Infinity;
   const bucket = () => {
     const sec = Math.floor((Date.now() - j.started) / 1000);
-    while (j.timeline.length <= sec) j.timeline.push({ t: j.timeline.length, ok: 0, err: 0, sumMs: 0 });
+    while (j.timeline.length <= sec) j.timeline.push({ t: j.timeline.length, ok: 0, err: 0, sumMs: 0, lat: [], n: 0 });
     return j.timeline[sec];
   };
   // Optional fixed arrival rate ("open loop"): requests are spaced 1000/rps ms apart,
@@ -67,7 +69,10 @@ function startLoad(opts) {
         if (!j.running || Date.now() >= until) break;
       }
       j.sent++;
+      const id = ++seq;
+      j.inflight.set(id, Date.now());
       const r = await backend.callService({ ...opts, worker: `${j.id}-${w}` });
+      j.inflight.delete(id);
       j.done++;
       recordHit(r);
       const b = bucket();
@@ -76,6 +81,10 @@ function startLoad(opts) {
         if (j.latencies.length < 50000) j.latencies.push(r.ms);
         b.ok++;
         b.sumMs += r.ms;
+        // keep a fixed-size random sample of each second's latencies, for percentiles
+        b.n++;
+        if (b.lat.length < 400) b.lat.push(r.ms);
+        else { const k = Math.floor(Math.random() * b.n); if (k < 400) b.lat[k] = r.ms; }
       } else {
         j.errors++;
         b.err++;
@@ -100,6 +109,78 @@ function jobView(j) {
     p50: pct(50), p95: pct(95), p99: pct(99), elapsed, rps: elapsed > 0 ? Math.round(j.done / elapsed) : 0,
     lastError: j.lastError,
     timeline: j.timeline.slice(-120).map((b) => ({ t: b.t, ok: b.ok, err: b.err, avgMs: b.ok ? Math.round(b.sumMs / b.ok) : null })),
+  };
+}
+
+// ---------------- SLO ----------------
+// The SLO lives in the cluster as a ConfigMap (manifests/07-slo.yaml).
+function sloConfig(configmaps) {
+  const cm = (configmaps || []).find((c) => c.data && c.data.latencyThresholdMs);
+  if (!cm) return null;
+  const num = (k, d) => (Number.isFinite(Number(cm.data[k])) && cm.data[k] !== '' ? Number(cm.data[k]) : d);
+  return {
+    name: cm.name,
+    service: cm.data.service || 'echo',
+    percentile: num('latencyPercentile', 95),
+    thresholdMs: num('latencyThresholdMs', 500),
+    maxErrorPct: num('maxErrorRatePercent', 1),
+    windowSec: Math.max(5, num('windowSeconds', 30)),
+  };
+}
+
+const percentile = (arr, p) => {
+  if (!arr.length) return null;
+  const a = [...arr].sort((x, y) => x - y);
+  return a[Math.min(a.length - 1, Math.floor((p / 100) * a.length))];
+};
+
+// Judge the load test against the SLO over a rolling window.
+// Requests still waiting for an answer count too: an overloaded pod that answers
+// nothing must show up as a violation, not as "no data".
+function evaluateSlo(cfg, j) {
+  if (!j) return { cfg, status: 'idle' };
+  if (j.opts.service !== cfg.service) return { cfg, status: 'other-service' };
+  const now = j.finished || Date.now();
+  const lastSec = Math.floor((now - j.started) / 1000) - 1; // last completed second
+  const W = cfg.windowSec;
+  const win = (end, withInflight) => {
+    const sample = [];
+    let ok = 0, err = 0;
+    for (let t = Math.max(0, end - W + 1); t <= end; t++) {
+      const b = j.timeline[t];
+      if (!b) continue;
+      ok += b.ok; err += b.err;
+      sample.push(...b.lat);
+    }
+    let waiting = 0;
+    if (withInflight) {
+      for (const st of j.inflight.values()) {
+        const age = now - st;
+        if (age > cfg.thresholdMs) { sample.push(age); waiting++; }
+      }
+    }
+    const total = ok + err + waiting;
+    if (total < 10) return null;
+    const p = percentile(sample, cfg.percentile);
+    const errPct = (err / Math.max(1, ok + err)) * 100;
+    return { end, p: p == null ? null : Math.round(p), errPct: Math.round(errPct * 10) / 10, total, waiting, met: p != null && p <= cfg.thresholdMs && errPct <= cfg.maxErrorPct };
+  };
+  const history = [];
+  for (let end = Math.max(0, lastSec - 180); end <= lastSec; end++) {
+    if (end % 2 && end !== lastSec) continue; // one point every 2 s keeps it cheap
+    const v = win(end, false);
+    if (v) history.push({ t: end, p: v.p, errPct: v.errPct, met: v.met });
+  }
+  const current = win(lastSec, j.running);
+  return {
+    cfg,
+    status: !current ? 'collecting' : current.met ? 'met' : 'violated',
+    current,
+    history,
+    running: j.running,
+    elapsed: Math.round((now - j.started) / 1000),
+    // over the whole run: how much of the time was the SLO met?
+    metPct: history.length ? Math.round((history.filter((h) => h.met).length / history.length) * 100) : null,
   };
 }
 
@@ -185,7 +266,11 @@ const PROTECTED_NS = new Set(['default', 'kube-system', 'kube-public', 'kube-nod
 
 const routes = {
   'GET /api/info': async () => backend.info(),
-  'GET /api/state': async (req, url) => ({ ...(await backend.state(url.searchParams.get('ns') || 'workshop')), load: jobView(job), hits: hitsView() }),
+  'GET /api/state': async (req, url) => {
+    const st = await backend.state(url.searchParams.get('ns') || 'workshop');
+    const cfg = sloConfig(st.configmaps);
+    return { ...st, load: jobView(job), hits: hitsView(), slo: cfg ? evaluateSlo(cfg, job) : null };
+  },
   'GET /api/templates': async () => templates(),
   'POST /api/apply': async (req, url, body) => backend.apply(parseDocs(body.yaml), body.ns || 'workshop'),
   'POST /api/live': async (req, url, body) => {
