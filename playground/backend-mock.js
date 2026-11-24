@@ -73,6 +73,9 @@ class MockBackend {
           }
           o.__appliedReplicas = o.spec.replicas;
         }
+        const prevObj = this.objs.get(this.key(o.kind, n, o.metadata.name));
+        o.__created = prevObj?.__created || new Date().toISOString();
+        o.__generation = (prevObj?.__generation || 0) + (prevObj && JSON.stringify(prevObj.spec) === JSON.stringify(o.spec) ? 0 : 1);
         if (o.kind === 'Pod') this.createPod(n, o, null);
         this.objs.set(this.key(o.kind, n, o.metadata.name), o);
         out.push({ ok: true, ref: `${o.kind}/${o.metadata.name}`, msg: 'applied' });
@@ -103,6 +106,47 @@ class MockBackend {
       out.push({ ok: true, ref: `${o.kind}/${o.metadata.name}`, msg: 'deleted' });
     }
     return out;
+  }
+
+  // The simulated equivalent of `kubectl get -o yaml`: the stored object plus a status.
+  async live(objs, ns) {
+    const st = await this.state(ns);
+    const strip = (o) => JSON.parse(JSON.stringify(o, (k, v) => (k.startsWith('__') ? undefined : v)));
+    return objs.map((o) => {
+      const n = o.metadata?.namespace || ns;
+      const ref = `${o.kind}/${o.metadata?.name}`;
+      if (o.kind === 'Namespace') {
+        const has = this.namespaces.has(o.metadata.name);
+        return has
+          ? { ref, found: true, obj: { apiVersion: 'v1', kind: 'Namespace', metadata: { name: o.metadata.name, labels: { 'kubernetes.io/metadata.name': o.metadata.name } }, spec: { finalizers: ['kubernetes'] }, status: { phase: this.terminating.has(o.metadata.name) ? 'Terminating' : 'Active' } } }
+          : { ref, found: false, error: 'not found' };
+      }
+      const src = this.objs.get(this.key(o.kind, n, o.metadata?.name));
+      if (!src) return { ref, found: false, error: 'not found' };
+      const obj = strip(src);
+      obj.metadata = { ...obj.metadata, namespace: n, uid: `sim-${hash(ref + src.__created)}`, generation: src.__generation, creationTimestamp: src.__created };
+      if (o.kind === 'Deployment') {
+        const d = st.deployments.find((x) => x.name === o.metadata.name);
+        const rs = st.replicasets.filter((r) => r.deployment === o.metadata.name);
+        obj.metadata.annotations = { ...(obj.metadata.annotations || {}), 'deployment.kubernetes.io/revision': String(Math.max(1, ...rs.map((r) => Number(r.revision)))) };
+        obj.spec.progressDeadlineSeconds ??= 600;
+        obj.spec.revisionHistoryLimit ??= 10;
+        obj.status = { observedGeneration: src.__generation, replicas: d.updated + (d.replicas - d.updated), updatedReplicas: d.updated, readyReplicas: d.ready, availableReplicas: d.available,
+          conditions: [{ type: 'Available', status: d.available >= d.replicas ? 'True' : 'False', reason: d.available >= d.replicas ? 'MinimumReplicasAvailable' : 'MinimumReplicasUnavailable' }] };
+      }
+      if (o.kind === 'Service') {
+        const s = st.services.find((x) => x.name === o.metadata.name);
+        obj.spec = { type: 'ClusterIP', clusterIP: s.clusterIP, clusterIPs: [s.clusterIP], sessionAffinity: 'None', ...obj.spec };
+        obj.spec.ports = (obj.spec.ports || []).map((p) => ({ protocol: 'TCP', ...p }));
+        obj.status = { loadBalancer: {} };
+      }
+      if (o.kind === 'HorizontalPodAutoscaler') {
+        const h = st.hpas.find((x) => x.name === o.metadata.name);
+        obj.status = { currentReplicas: h.current, desiredReplicas: h.desired, lastScaleTime: h.lastScale,
+          currentMetrics: h.cpuNow == null ? [] : [{ type: 'Resource', resource: { name: 'cpu', current: { averageUtilization: h.cpuNow } } }] };
+      }
+      return { ref, found: true, obj };
+    });
   }
 
   // Like deleting a namespace: everything in it goes, then the namespace itself.

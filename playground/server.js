@@ -125,6 +125,52 @@ function parseDocs(text) {
   return yaml.loadAll(text).filter((d) => d && typeof d === 'object');
 }
 
+// Render a live object as YAML, tagging every line with who wrote it:
+//   you    - the field is in the YAML you applied
+//   server - the API server or a controller filled it in (defaults, uid, ...)
+//   status - the status block, which reports what actually exists
+function annotatedYaml(live, mine) {
+  const lines = [];
+  const has = (path) => {
+    let cur = mine;
+    for (const k of path) {
+      if (cur == null || typeof cur !== 'object' || !(k in cur)) return false;
+      cur = cur[k];
+    }
+    return true;
+  };
+  const tag = (path) => (path[0] === 'status' ? 'status' : has(path) ? 'you' : 'server');
+  const scalar = (v) => {
+    if (typeof v === 'string' && v.includes('\n')) return JSON.stringify(v);
+    return yaml.dump(v, { lineWidth: -1, flowLevel: 0 }).trimEnd();
+  };
+  const isObj = (v) => v && typeof v === 'object' && !Array.isArray(v);
+  const entries = (obj, path, ind, firstPrefix) =>
+    Object.entries(obj).forEach(([k, v], i) => emit(k, v, path.concat(k), ind, i === 0 ? firstPrefix : ind));
+  function emit(key, val, path, ind, prefix) {
+    const t = tag(path);
+    if (isObj(val)) {
+      if (!Object.keys(val).length) return lines.push({ t: `${prefix}${key}: {}`, tag: t });
+      lines.push({ t: `${prefix}${key}:`, tag: t });
+      return entries(val, path, ind + '  ', ind + '  ');
+    }
+    if (Array.isArray(val)) {
+      if (!val.length) return lines.push({ t: `${prefix}${key}: []`, tag: t });
+      lines.push({ t: `${prefix}${key}:`, tag: t });
+      return val.forEach((item, i) => {
+        if (isObj(item) && Object.keys(item).length) entries(item, path.concat(i), ind + '  ', ind + '- ');
+        else lines.push({ t: `${ind}- ${scalar(item)}`, tag: tag(path.concat(i)) });
+      });
+    }
+    lines.push({ t: `${prefix}${key}: ${scalar(val)}`, tag: t });
+  }
+  // put the familiar top-level keys first, in kubectl's order
+  const order = ['apiVersion', 'kind', 'metadata', 'spec', 'data', 'status'];
+  const keys = [...order.filter((k) => k in live), ...Object.keys(live).filter((k) => !order.includes(k))];
+  keys.forEach((k) => emit(k, live[k], [k], '', ''));
+  return lines;
+}
+
 function templates() {
   if (!MANIFESTS) return [];
   const walk = (dir, prefix = '') =>
@@ -142,6 +188,20 @@ const routes = {
   'GET /api/state': async (req, url) => ({ ...(await backend.state(url.searchParams.get('ns') || 'workshop')), load: jobView(job), hits: hitsView() }),
   'GET /api/templates': async () => templates(),
   'POST /api/apply': async (req, url, body) => backend.apply(parseDocs(body.yaml), body.ns || 'workshop'),
+  'POST /api/live': async (req, url, body) => {
+    const mine = parseDocs(body.yaml);
+    const res = await backend.live(parseDocs(body.yaml), body.ns || 'workshop');
+    return res.map((r, i) => {
+      if (!r.found) return r;
+      const o = r.obj;
+      delete o.metadata?.managedFields;
+      if (o.metadata?.annotations) {
+        delete o.metadata.annotations['kubectl.kubernetes.io/last-applied-configuration'];
+        if (!Object.keys(o.metadata.annotations).length) delete o.metadata.annotations;
+      }
+      return { ref: r.ref, found: true, lines: annotatedYaml(o, mine[i] || {}) };
+    });
+  },
   'POST /api/delete': async (req, url, body) => backend.remove(parseDocs(body.yaml), body.ns || 'workshop'),
   'POST /api/scale': async (req, url, b) => (await backend.scale(b.ns, b.name, Number(b.replicas)), { ok: true }),
   'POST /api/restart': async (req, url, b) => (await backend.restart(b.ns, b.name), { ok: true }),

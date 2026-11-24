@@ -1,6 +1,6 @@
 // Talks to a real cluster (kind, minikube, Docker Desktop, k3d...).
 const http = require('http');
-const { Kube } = require('./kube');
+const { Kube, resourcePath } = require('./kube');
 
 function cpuToMilli(q) {
   if (q == null) return 0;
@@ -237,6 +237,23 @@ class RealBackend {
         out.push({ ok: true, ref: `${o.kind}/${o.metadata.name}`, msg: 'deleted' });
       } catch (e) {
         out.push({ ok: false, ref: `${o.kind}/${o.metadata?.name}`, msg: e.message });
+      }
+    }
+    return out;
+  }
+
+  // What the cluster actually stored for each object in the YAML: spec (with defaults
+  // filled in) plus the status that controllers write. Like `kubectl get -o yaml`.
+  async live(objs, ns) {
+    const out = [];
+    for (const o of objs) {
+      this.withNs(o, ns);
+      const ref = `${o.kind}/${o.metadata?.name}`;
+      try {
+        const p = resourcePath(o.apiVersion, o.kind, o.metadata.namespace, o.metadata.name);
+        out.push({ ref, found: true, obj: await this.kube.get(p) });
+      } catch (e) {
+        out.push({ ref, found: false, error: e.status === 404 ? 'not found' : e.message });
       }
     }
     return out;

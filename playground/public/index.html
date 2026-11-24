@@ -16,46 +16,82 @@
       <span class="chip" id="chip-version">…</span>
       <span class="chip" id="chip-metrics">metrics …</span>
     </div>
-    <label class="ns">namespace
+    <label class="ns" id="ns-wrap" hidden>namespace
       <select id="ns-select"></select>
     </label>
-    <button class="btn danger ghost" id="btn-reset" title="Delete the namespace and everything in it, and restart the lab steps">⟲ Reset lab</button>
+    <label class="check" title="Show every panel, whatever step you are on (instructor mode)"><input type="checkbox" id="show-all" /> show all panels</label>
+    <button class="btn danger ghost" id="btn-reset" title="Delete the namespace and everything in it, and start again at step 1">⟲ Reset lab</button>
   </header>
 
+  <nav class="stepper" id="stepper" aria-label="Lab steps"></nav>
+
   <main class="layout">
-    <!-- LEFT: guided lab + YAML editor -->
+    <!-- LEFT: the lesson and the YAML -->
     <section class="col col-left">
-      <div class="card">
-        <div class="card-h"><h2>Lab steps</h2><span class="muted small" id="lab-progress"></span></div>
-        <ol class="steps" id="steps"></ol>
-      </div>
+      <article class="card step-card" id="step-card">
+        <div class="step-head">
+          <span class="eyebrow" id="step-eyebrow"></span>
+          <h1 id="step-title"></h1>
+        </div>
+        <div class="step-intro" id="step-intro"></div>
+        <ul class="tasks" id="step-tasks"></ul>
+        <p class="watch" id="step-watch"></p>
+        <div class="row gap step-nav">
+          <button class="btn ghost" id="btn-prev">← Back</button>
+          <span class="grow"></span>
+          <button class="btn" id="btn-next">Next step →</button>
+        </div>
+      </article>
+
       <div class="card editor-card">
         <div class="card-h">
-          <h2>Manifest</h2>
-          <select id="tpl-select" title="Load a template"></select>
+          <div class="tabs" role="tablist">
+            <button class="tab active" data-tab="yours" role="tab">Your YAML</button>
+            <button class="tab" data-tab="live" role="tab" title="What the cluster stored: your spec, defaults and status">Cluster’s copy</button>
+          </div>
+          <select id="file-select" title="Open another manifest"></select>
         </div>
-        <div class="code-editor">
-          <pre id="yaml-hl" aria-hidden="true"><code></code></pre>
-          <textarea id="yaml" wrap="off" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="Paste or write Kubernetes YAML here…"></textarea>
+
+        <div id="pane-yours">
+          <div class="sync" id="sync-status"></div>
+          <div class="code-editor" id="editor">
+            <div class="gutter" aria-hidden="true"><div class="gutter-inner" id="gutter"></div></div>
+            <div class="code-area">
+              <pre id="yaml-hl" aria-hidden="true"><code></code></pre>
+              <textarea id="yaml" wrap="off" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="Paste or write Kubernetes YAML here…" aria-label="YAML editor"></textarea>
+            </div>
+          </div>
+          <div class="row gap editor-actions">
+            <button class="btn primary big" id="btn-apply" title="Ctrl/Cmd + Enter">Apply</button>
+            <button class="btn danger ghost" id="btn-delete">Delete</button>
+            <button class="btn ghost" id="btn-revert" title="Throw away your edits and reload the original file">Revert file</button>
+            <button class="btn ghost" id="btn-solution" hidden>Show solution</button>
+            <span class="muted small grow mono" id="apply-hint"></span>
+          </div>
+          <ol class="notes" id="notes"></ol>
         </div>
-        <div class="row gap">
-          <button class="btn primary" id="btn-apply">Apply</button>
-          <button class="btn danger ghost" id="btn-delete">Delete</button>
-          <span class="muted small grow" id="apply-hint">kubectl apply -f -</span>
+
+        <div id="pane-live" hidden>
+          <p class="live-legend">What the API server stored for the objects in this file: <span class="lg you">your spec</span>, fields <span class="lg server">the API server added</span>, and <span class="lg status">status</span>, written by controllers. You never write <code>status</code>: it reports what actually exists.</p>
+          <div class="code-editor readonly">
+            <div class="gutter" aria-hidden="true"><div class="gutter-inner" id="live-gutter"></div></div>
+            <div class="code-area"><pre id="live-view" tabindex="0"><code></code></pre></div>
+          </div>
         </div>
       </div>
+
       <div class="card">
-        <div class="card-h"><h2>Activity</h2><span class="muted small">kubectl equivalents</span></div>
-        <div class="activity" id="activity"></div>
+        <div class="card-h"><h2>Activity</h2><span class="muted small">the kubectl command for each thing you do</span></div>
+        <div class="activity" id="activity"><span class="muted small">Nothing yet. Apply your first YAML.</span></div>
       </div>
     </section>
 
-    <!-- CENTER: topology -->
-    <section class="col col-center">
+    <!-- RIGHT: what the cluster did about it -->
+    <section class="col col-right">
       <div class="card topo-card">
         <div class="card-h">
           <h2>Cluster</h2>
-          <div class="legend">
+          <div class="legend" id="legend">
             <span><i class="dot ok"></i>ready</span>
             <span><i class="dot warn"></i>not ready</span>
             <span><i class="dot info"></i>starting</span>
@@ -69,15 +105,13 @@
           <div class="nodes" id="nodes"></div>
         </div>
       </div>
-      <div class="card">
-        <div class="card-h"><h2>Workloads</h2></div>
+
+      <div class="card gated" data-feature="workloads" id="workloads-card" hidden>
+        <div class="card-h"><h2>Workloads</h2><span class="muted small">Deployment → ReplicaSets → Pods</span></div>
         <div id="workloads" class="workloads"></div>
       </div>
-    </section>
 
-    <!-- RIGHT: traffic, autoscaling, events -->
-    <section class="col col-right">
-      <div class="card">
+      <div class="card gated" data-feature="request" hidden>
         <div class="card-h"><h2>Traffic</h2><span class="muted small" id="traffic-route"></span></div>
         <div class="row gap">
           <label class="field grow">service
@@ -88,53 +122,47 @@
           </label>
         </div>
         <label class="field">path
-          <div class="row gap">
-            <input id="path" value="/" class="grow mono" />
-          </div>
+          <input id="path" value="/" class="mono" />
         </label>
-        <div class="presets" id="presets">
-          <button data-p="/">/</button>
-          <button data-p="/work?ms=150">/work?ms=150</button>
-          <button data-p="/toggle-ready" title="Flip readiness on whichever pod answers">/toggle-ready</button>
-          <button data-p="/crash" title="Crash whichever pod answers">/crash</button>
-        </div>
+        <div class="presets" id="presets"></div>
         <div class="row gap">
           <button class="btn" id="btn-send">Send 1 request</button>
           <span class="muted small grow" id="single-status"></span>
         </div>
         <pre class="response" id="response">—</pre>
 
-        <div class="sub-h">Load generator</div>
-        <div class="row gap">
-          <label class="field grow">max in flight: <b id="conc-val">20</b>
-            <input type="range" id="conc" min="1" max="100" value="20" />
+        <div class="gated" data-feature="load" hidden>
+          <div class="sub-h">Load generator</div>
+          <div class="row gap">
+            <label class="field grow">max in flight: <b id="conc-val">20</b>
+              <input type="range" id="conc" min="1" max="100" value="20" />
+            </label>
+            <label class="field w90">seconds
+              <input type="number" id="duration" min="1" max="600" value="30" />
+            </label>
+          </div>
+          <label class="field">rate limit: <b id="rps-val">off — as fast as possible</b>
+            <input type="range" id="rps" min="0" max="50" value="0" />
           </label>
-          <label class="field w90">seconds
-            <input type="number" id="duration" min="1" max="600" value="60" />
-          </label>
-        </div>
-        <label class="field">rate limit: <b id="rps-val">off — as fast as possible</b>
-          <input type="range" id="rps" min="0" max="50" value="0" />
-        </label>
-        <div class="row gap">
           <label class="check"><input type="checkbox" id="keepalive" /> reuse connections (keep-alive)</label>
+          <div class="row gap">
+            <button class="btn primary" id="btn-load">Start load</button>
+            <button class="btn ghost" id="btn-stop" disabled>Stop</button>
+            <button class="btn ghost gated" data-feature="hpa" id="btn-hpa-preset" hidden title="/work?ms=100 at 8 req/s for 180 s">Use the autoscaling test</button>
+          </div>
+          <div class="stats" id="load-stats"></div>
+          <div class="dist" id="dist"></div>
+          <canvas class="chart" id="chart-load" height="120"></canvas>
         </div>
-        <div class="row gap">
-          <button class="btn primary" id="btn-load">Start load</button>
-          <button class="btn ghost" id="btn-stop" disabled>Stop</button>
-        </div>
-        <div class="stats" id="load-stats"></div>
-        <div class="dist" id="dist"></div>
-        <canvas class="chart" id="chart-load" height="120"></canvas>
       </div>
 
-      <div class="card" id="hpa-card">
+      <div class="card gated" data-feature="hpa" hidden>
         <div class="card-h"><h2>Autoscaling</h2><span class="muted small" id="hpa-name"></span></div>
-        <div id="hpa-body" class="muted small">No HorizontalPodAutoscaler yet. Apply <code>05-hpa.yaml</code>.</div>
+        <div id="hpa-body" class="muted small"></div>
         <canvas class="chart" id="chart-hpa" height="130"></canvas>
       </div>
 
-      <div class="card">
+      <div class="card gated" data-feature="events" hidden>
         <div class="card-h"><h2>Events</h2><span class="muted small">kubectl get events</span></div>
         <div class="events" id="events"></div>
       </div>

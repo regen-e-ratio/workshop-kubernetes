@@ -1,5 +1,6 @@
-/* K8s Playground — browser side. Vanilla JS, no build step. */
+/* K8s Playground — a step-by-step, YAML-first lab. Vanilla JS, no build step. */
 const $ = (s) => document.querySelector(s);
+const $$ = (s) => [...document.querySelectorAll(s)];
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const api = async (method, url, body) => {
   const r = await fetch(url, { method, headers: body ? { 'content-type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
@@ -7,91 +8,401 @@ const api = async (method, url, body) => {
   if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
   return j;
 };
+const store = {
+  get(k, d) { try { const v = localStorage.getItem('kp2.' + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem('kp2.' + k, JSON.stringify(v)); } catch {} },
+};
 
+const NS = 'workshop';
 const S = {
-  ns: localStorageGet('ns') || 'workshop',
-  info: null,
+  ns: store.get('ns', NS),
   state: null,
-  templates: [],
+  templates: {},          // file -> original text
+  buf: store.get('buf', {}),        // file -> the student's current text
+  applied: store.get('applied', {}), // file -> text at the last successful Apply
+  file: store.get('file', '00-namespace.yaml'),
+  step: store.get('step', 0),
+  maxStep: store.get('maxStep', 0),
+  flags: store.get('flags', {}),
+  showAll: store.get('showAll', false),
+  tab: 'yours',
   selectedSvc: null,
   hpaHistory: [],
   podEls: new Map(),
   drawerPod: null,
-  stepIdx: Number(localStorageGet('step') || 0),
 };
-function localStorageGet(k) { try { return localStorage.getItem('kp.' + k); } catch { return null; } }
-function localStorageSet(k, v) { try { localStorage.setItem('kp.' + k, v); } catch {} }
+const saveFlags = () => store.set('flags', S.flags);
+const flag = (k, v = true) => { if (S.flags[k] !== v) { S.flags[k] = v; saveFlags(); } };
 
-// ---------------- guided lab ----------------
+// ======================================================================
+// The lab. Each step: what to read, the file to edit, tasks checked live
+// against the cluster, notes on the YAML lines that matter, and which
+// panels it unlocks.
+// ======================================================================
+const dep = (s, name = 'echo') => s.deployments.find((d) => d.name === name);
+const svc = (s, name) => s.services.find((x) => x.name === name);
+const readyEps = (x) => (x ? x.endpoints.filter((e) => e.ready).length : 0);
+const bufHas = (file, re) => re.test(S.buf[file] ?? S.templates[file] ?? '');
+const appliedHas = (file, re) => re.test(S.applied[file] ?? '');
+
 const STEPS = [
-  { t: 'Create a namespace', tpl: '00-namespace.yaml', d: 'Namespaces group and isolate resources. Apply it, then pick “workshop” in the namespace menu.', done: (s) => s.namespaces.includes('workshop') },
-  { t: 'Add configuration', tpl: '01-configmap.yaml', d: 'A ConfigMap keeps config out of the image. Our pods will read MESSAGE from it.', done: (s) => s.configmaps.some((c) => c.name === 'echo-config') },
-  { t: 'Deploy the echo app', tpl: '02-deployment.yaml', d: 'A Deployment creates a ReplicaSet, which creates 3 Pods. Watch them go Pending → ContainerCreating → Running → ready, spread over the worker nodes.', done: (s) => s.deployments.some((d) => d.name === 'echo' && d.ready > 0) },
-  { t: 'Expose it with a Service', tpl: '03-service.yaml', d: 'The Service selects pods by label (app: echo). Lines appear from the Service to every ready pod: those are its endpoints.', done: (s) => s.services.some((x) => x.name === 'echo' && x.endpoints.length) },
-  { t: 'Call the Service', d: 'In the Traffic panel, pick “echo” and press “Send 1 request” a few times. Different pods answer — the Service load-balances.', done: () => S.sentOnce },
-  { t: 'Reach it from your laptop', tpl: '04-service-nodeport.yaml', d: 'A NodePort opens port 30080 on every node. kind maps it to your machine: run  curl http://localhost:30080  in a terminal.', done: (s) => s.services.some((x) => x.type === 'NodePort' && x.name === 'echo-public') },
-  { t: 'Scale by hand', d: 'Use the + / − buttons under Workloads (kubectl scale). New pods get endpoints automatically once ready.', done: (s) => s.deployments.some((d) => d.name === 'echo' && d.replicas !== 3) },
-  { t: 'Self-healing', d: 'Click a pod and delete it — or send /crash. The ReplicaSet notices fewer pods than desired and replaces it.', done: () => S.killedPod },
-  { t: 'Load-balancing under load', d: 'Start load on “/” with 20 parallel requests. Watch the per-pod distribution. Then tick “reuse connections” and compare (in-cluster mode).', done: (s) => !!s.load },
-  { t: 'Rolling update to v2', tpl: 'extras/echo-v2.yaml', d: 'Same Deployment, new version + colour. Start load first and watch zero-downtime replacement: a new ReplicaSet scales up while the old one scales down.', done: (s) => s.deployments.some((d) => d.version === 'v2' && d.updated === d.replicas) },
-  { t: 'Autoscale with an HPA', tpl: '05-hpa.yaml', d: 'Apply the HPA (it first scales echo down to 1 idle pod). Then load /work?ms=100 at a rate of 8 req/s for 180 s: one pod cannot keep up, latency climbs, CPU passes 50 % of the request → more pods → latency falls. Stop the load and watch it scale back down.', done: (s) => s.hpas.some((h) => h.current > 3) },
-  { t: 'Bonus: debug a broken Service', tpl: 'extras/broken-selector.yaml', d: 'This Service has no endpoints. Send it a request, read the error, find the typo, fix and re-apply.', done: (s) => s.services.some((x) => x.name === 'echo-broken' && x.endpoints.length) },
-  { t: 'Bonus: NetworkPolicy', tpl: '06-networkpolicy.yaml', d: 'Only pods labelled role=frontend (and the playground) may reach echo. Test from the curl pod (extras/curl-client.yaml) with and without the label. Needs a CNI that enforces policies.', done: (s) => s.netpols.length > 0 },
+  {
+    chapter: 'Set up', title: 'Create a namespace', file: '00-namespace.yaml', unlock: ['nodes'],
+    intro: `<p>A namespace is a named area inside the cluster. Everything you create today goes in <code>workshop</code>.</p>
+      <p>This is about the smallest Kubernetes object there is: an <code>apiVersion</code>, a <code>kind</code> and a <code>name</code>. Read it, then press <b>Apply</b>.</p>`,
+    tasks: [{ t: 'Apply the YAML', ok: (s) => s.namespaces.includes(NS) }],
+    notes: [
+      { re: /^apiVersion:/, t: '<b>apiVersion + kind</b> tell the API server which type of object this is and which schema to check it against.' },
+      { re: /^kind:/, t: '<b>kind: Namespace</b>. Every Kubernetes object has a kind: Pod, Deployment, Service…' },
+      { re: /^\s+name:/, t: '<b>metadata.name</b> is how you, kubectl and other objects refer to it.' },
+    ],
+    watch: 'On the right: your cluster’s 3 nodes. Nothing runs on them yet. Open “Cluster’s copy” after applying to see what Kubernetes stored.',
+  },
+  {
+    chapter: 'Set up', title: 'Add configuration', file: '01-configmap.yaml', unlock: ['configmaps'],
+    intro: `<p>A <b>ConfigMap</b> keeps configuration outside the container image, so one image can run with different settings in dev, staging and production.</p>`,
+    tasks: [{ t: 'Apply the ConfigMap', ok: (s) => s.configmaps.some((c) => c.name === 'echo-config') }],
+    notes: [
+      { re: /^\s+namespace:/, t: '<b>metadata.namespace</b> puts the object in your namespace.' },
+      { re: /^data:/, t: '<b>data</b> is a plain map of strings. Our app will read <code>MESSAGE</code> from here in the next step.' },
+    ],
+    watch: 'Nothing visible happens in the cluster: a ConfigMap is just stored data until something uses it.',
+  },
+  {
+    chapter: 'Deploy', title: 'Deploy the echo app', file: '02-deployment.yaml', unlock: ['pods', 'workloads', 'events'],
+    intro: `<p>A <b>Deployment</b> says “I want 3 copies of this container running”. Kubernetes turns it into a <b>ReplicaSet</b>, which creates 3 <b>Pods</b>. The scheduler picks a node for each one, and the kubelet on that node starts it.</p>
+      <p>This file is longer. Use the numbered notes below the editor to walk through it.</p>`,
+    tasks: [
+      { t: 'Apply the Deployment', ok: (s) => !!dep(s) },
+      { t: 'All 3 pods are ready (green)', ok: (s) => (dep(s)?.ready || 0) >= 3 },
+    ],
+    notes: [
+      { re: /^\s+replicas:/, t: '<b>replicas</b>: how many pods should exist. It’s a number, not an action. Kubernetes keeps making it true.' },
+      { re: /^\s+matchLabels:/, t: '<b>selector</b>: which pods this Deployment owns: all pods labelled <code>app: echo</code>.' },
+      { re: /^\s+labels:/, nth: 1, t: '<b>template labels</b>: every pod gets these. They must match the selector above.' },
+      { re: /^\s+image:/, t: '<b>image</b>: the container to run. <code>imagePullPolicy: IfNotPresent</code> uses the copy already loaded on the nodes.' },
+      { re: /configMapKeyRef:/, t: '<b>configMapKeyRef</b>: <code>MESSAGE</code> comes from the ConfigMap you just created.' },
+      { re: /fieldRef:/, t: '<b>fieldRef</b> (Downward API): the pod learns its own name, node and IP. That is how a response tells you which pod answered.' },
+      { re: /^\s+requests:/, t: '<b>resources.requests</b>: CPU and memory the scheduler reserves on a node. Autoscaling percentages are measured against it.' },
+      { re: /readinessProbe:/, t: '<b>readinessProbe</b>: until <code>/readyz</code> answers, the pod gets no traffic.' },
+      { re: /livenessProbe:/, t: '<b>livenessProbe</b>: if <code>/healthz</code> stops answering, the container is restarted.' },
+    ],
+    watch: 'Pods appear on the worker nodes: Pending → ContainerCreating → Running, then green once the readiness probe passes. The Events panel narrates it.',
+  },
+  {
+    chapter: 'Deploy', title: 'Expose it with a Service', file: '03-service.yaml', unlock: ['services'],
+    intro: `<p>Pods come and go, and each new pod gets a new IP. A <b>Service</b> gives them one stable name and virtual IP, and spreads traffic over every <b>ready</b> pod whose labels match its <code>selector</code>.</p>`,
+    tasks: [
+      { t: 'Apply the Service', ok: (s) => !!svc(s, 'echo') },
+      { t: 'The Service has 3 ready endpoints', ok: (s) => readyEps(svc(s, 'echo')) >= 3 },
+    ],
+    notes: [
+      { re: /^\s+selector:/, t: '<b>selector</b>: “send traffic to pods labelled <code>app: echo</code>”. No list of pods anywhere, just a query.' },
+      { re: /^\s+port:/, t: '<b>port</b>: the port clients call on the Service (80).' },
+      { re: /targetPort:/, t: '<b>targetPort</b>: where traffic goes inside the pod: the container port named <code>http</code> (8080).' },
+    ],
+    watch: 'A Service box appears with a line to each pod. Those lines are its endpoints.',
+  },
+  {
+    chapter: 'Network', title: 'Call the Service', unlock: ['request'],
+    intro: `<p>In the <b>Traffic</b> panel, press <b>Send 1 request</b> a few times. You call the Service, not a pod. Each answer says which pod handled it.</p>
+      <p>Inside the cluster this Service is reachable at <code>http://echo.workshop.svc.cluster.local</code>: cluster DNS gives every Service a name.</p>`,
+    tasks: [
+      { t: 'Send a request', ok: () => (S.flags.answeredBy || []).length > 0 },
+      { t: 'Get answers from at least 2 different pods', ok: () => (S.flags.answeredBy || []).length >= 2 },
+    ],
+    watch: 'A dot travels along the wire to the pod that answered.',
+  },
+  {
+    chapter: 'Network', title: 'Reach it from your laptop', file: '04-service-nodeport.yaml', unlock: ['nodeport'],
+    intro: `<p>The <code>echo</code> Service has a <b>ClusterIP</b>: only reachable from inside the cluster. A <b>NodePort</b> Service also opens a port on every node. The kind cluster forwards node port 30080 to your laptop.</p>
+      <p>Apply it, then in a terminal run <code>curl http://localhost:30080</code> (on Windows: <code>curl.exe</code>).</p>`,
+    tasks: [
+      { t: 'Apply the NodePort Service', ok: (s) => svc(s, 'echo-public')?.type === 'NodePort' },
+      { t: 'I ran curl http://localhost:30080 and got an answer', manual: 'nodeportCurl' },
+    ],
+    notes: [
+      { re: /^\s+type:/, t: '<b>type: NodePort</b>. Other types: ClusterIP (the default) and LoadBalancer (asks a cloud for an external IP).' },
+      { re: /nodePort:/, t: '<b>nodePort</b>: the port opened on every node, in the range 30000–32767.' },
+    ],
+    watch: 'Both Services point at the same pods: their selectors are the same.',
+  },
+  {
+    chapter: 'Operate', title: 'Scale by editing the YAML', file: '02-deployment.yaml',
+    intro: `<p>To change the cluster, change the YAML and apply it again. Kubernetes compares what you want with what exists and closes the gap.</p>
+      <p>In the editor, change <code>replicas: 3</code> to <code>replicas: 5</code>. The left margin marks lines you changed since your last Apply. Then press <b>Apply</b>.</p>`,
+    tasks: [
+      { t: 'Change replicas to 5 in the editor', ok: () => bufHas('02-deployment.yaml', /^\s+replicas:\s*5\s*$/m) },
+      { t: 'Apply it: 5 pods ready', ok: (s) => dep(s)?.replicas === 5 && dep(s)?.ready >= 5 },
+    ],
+    notes: [{ re: /^\s+replicas:/, t: '<b>replicas</b>: the only line to change. Same as <code>kubectl scale deployment/echo --replicas=5</code>, except now the file stays the source of truth.' }],
+    watch: 'Two new pods; once ready, the Service connects to them by itself.',
+  },
+  {
+    chapter: 'Operate', title: 'Self-healing', file: '02-deployment.yaml', unlock: ['poddelete', 'chaos'],
+    intro: `<p>You declared 5 pods. Now make reality disagree:</p>
+      <ul><li><b>Delete a pod</b>: click it in the cluster view, then <b>Delete pod</b>.</li>
+      <li><b>Crash a container</b>: send a request with path <code>/crash</code>.</li>
+      <li><b>Fail readiness</b>: send <code>/toggle-ready</code>. The pod keeps running but stops getting traffic.</li></ul>`,
+    tasks: [
+      { t: 'Delete a pod: the ReplicaSet makes a new one', ok: () => !!S.flags.killedPod },
+      { t: 'Crash a container: the kubelet restarts it (↻)', ok: (s) => s.pods.some((p) => p.restarts > 0) },
+      { t: 'Make a pod not ready: its line turns dashed', ok: (s) => s.services.some((x) => x.endpoints.some((e) => !e.ready)) },
+    ],
+    notes: [
+      { re: /readinessProbe:/, t: '<b>readinessProbe</b> failing → removed from the Service endpoints, not restarted.' },
+      { re: /livenessProbe:/, t: '<b>livenessProbe</b> failing (or the process exiting) → container restarted in place.' },
+    ],
+    watch: 'A deleted pod comes back with a new name and IP. A crashed one keeps its name and its restart counter goes up.',
+  },
+  {
+    chapter: 'Operate', title: 'Load-balancing under load', unlock: ['load'],
+    intro: `<p>Start a load test on path <code>/</code> and look at how the requests spread over the pods.</p>
+      <p>Then tick <b>reuse connections</b> and run it again. Why does it get lumpy? kube-proxy balances <i>connections</i>, not requests.</p>`,
+    tasks: [
+      { t: 'Run a load test', ok: (s) => (s.load?.done || 0) > 100 || !!S.flags.loadRan },
+      { t: 'Run it again with keep-alive', ok: (s) => (s.load?.opts?.keepAlive && s.load.done > 100) || !!S.flags.keepAliveRan },
+    ],
+    watch: 'The bars show requests answered per pod.',
+  },
+  {
+    chapter: 'Release', title: 'Change the configuration', file: '01-configmap.yaml', unlock: ['restart'],
+    intro: `<p>Edit <code>MESSAGE</code> in the ConfigMap and apply it. Then send a request. Still the old message?</p>
+      <p>Environment variables are read when a container <i>starts</i>, so running pods keep the old value. Press <b>restart</b> under Workloads (that is <code>kubectl rollout restart</code>) and try again.</p>`,
+    tasks: [
+      { t: 'Change MESSAGE and apply', ok: (s) => { const m = s.configmaps.find((c) => c.name === 'echo-config')?.data?.MESSAGE; return m != null && m !== 'Hello from Kubernetes!'; } },
+      { t: 'Restart the Deployment', ok: () => !!S.flags.restarted },
+      { t: 'A response shows your new message', ok: (s) => { const m = s.configmaps.find((c) => c.name === 'echo-config')?.data?.MESSAGE; return !!m && S.flags.lastMessage === m && m !== 'Hello from Kubernetes!'; } },
+    ],
+    notes: [{ re: /MESSAGE:/, t: '<b>MESSAGE</b>: change the text between the quotes.' }],
+    watch: 'Restarting replaces every pod one by one: a rolling update with no change in the image.',
+  },
+  {
+    chapter: 'Release', title: 'Roll out version 2', file: '02-deployment.yaml', solution: 'extras/echo-v2.yaml',
+    intro: `<p>Ship a new version. In the Deployment, set <code>VERSION</code> to <code>"v2"</code> and <code>COLOR</code> to <code>"#f59e0b"</code>.</p>
+      <p>Start a load test first (Traffic panel), then <b>Apply</b>. A new ReplicaSet scales up one pod at a time while the old one scales down, with no failed requests.</p>`,
+    tasks: [
+      { t: 'Set VERSION to "v2" in the editor', ok: () => bufHas('02-deployment.yaml', /name:\s*VERSION\s*\n\s*value:\s*["']?v2/) },
+      { t: 'Apply it: every pod runs v2', ok: (s) => { const d = dep(s); return d?.version === 'v2' && d.updated === d.replicas && d.ready >= d.replicas && s.pods.filter((p) => p.deployment === 'echo' && p.status !== 'Terminating').every((p) => p.version === 'v2'); } },
+    ],
+    notes: [
+      { re: /maxSurge:/, t: '<b>maxSurge: 1</b>: at most one extra pod during the rollout.' },
+      { re: /maxUnavailable:/, t: '<b>maxUnavailable: 0</b>: never fewer ready pods than <code>replicas</code>. That is what makes it zero-downtime.' },
+      { re: /name:\s*VERSION/, t: '<b>VERSION</b>: changing anything under <code>template</code> creates a new ReplicaSet: a new revision.' },
+      { re: /name:\s*COLOR/, t: '<b>COLOR</b>: the pods’ colour in the cluster view, so you can watch v1 turn into v2.' },
+    ],
+    watch: 'Under Workloads: the new ReplicaSet (rev 2+) grows while the old one shrinks. Undo with kubectl rollout undo deployment/echo -n workshop.',
+  },
+  {
+    chapter: 'Scale', title: 'Autoscale with an HPA', file: '05-hpa.yaml', unlock: ['hpa'],
+    intro: `<p>A <b>HorizontalPodAutoscaler</b> edits <code>replicas</code> for you based on CPU, measured as a percentage of <code>resources.requests.cpu</code>.</p>
+      <p>Apply it. It first scales echo down to 1 idle pod. Then press <b>Use the autoscaling test</b> in the Traffic panel and <b>Start load</b>. One pod can’t keep up, so latency climbs, the HPA adds pods, and latency falls.</p>`,
+    tasks: [
+      { t: 'Apply the HPA', ok: (s) => s.hpas.length > 0 },
+      { t: 'Start the autoscaling load test', ok: (s) => !!(s.load?.running && /work/.test(s.load.opts.path)) || !!S.flags.hpaLoad },
+      { t: 'The HPA scaled echo past 3 pods', ok: (s) => s.hpas.some((h) => h.current > 3) },
+    ],
+    notes: [
+      { re: /scaleTargetRef:/, t: '<b>scaleTargetRef</b>: the Deployment whose <code>replicas</code> the HPA will change.' },
+      { re: /minReplicas:/, t: '<b>minReplicas / maxReplicas</b>: the range it may choose from.' },
+      { re: /averageUtilization:/, t: '<b>averageUtilization: 50</b>: aim for 50% of the 100m CPU request per pod.' },
+      { re: /stabilizationWindowSeconds:/, t: '<b>stabilizationWindowSeconds</b>: wait this long before scaling <i>down</i>, to avoid flapping (default 300 s).' },
+    ],
+    watch: 'Autoscaling chart: CPU (orange) rises above the dashed target, then pods (green) step up. Metrics lag 15–60 s on a real cluster.',
+  },
+  {
+    chapter: 'Bonus', title: 'Debug a broken Service', file: 'extras/broken-selector.yaml', unlock: ['all'],
+    intro: `<p>Apply this Service and send it a request (pick <code>echo-broken</code> in the Traffic panel). It fails. Find out why in the YAML, fix it and apply again.</p>`,
+    tasks: [
+      { t: 'Apply the broken Service', ok: (s) => !!svc(s, 'echo-broken') },
+      { t: 'Fix it: it has ready endpoints', ok: (s) => readyEps(svc(s, 'echo-broken')) > 0 },
+    ],
+    notes: [{ re: /^\s+app:/, t: 'Compare this <b>selector</b> with the pod labels. One character is wrong.' }],
+    watch: 'A Service with zero endpoints is drawn in red.',
+  },
+  {
+    chapter: 'Bonus', title: 'Lock it down with a NetworkPolicy', file: '06-networkpolicy.yaml', unlock: ['all'],
+    intro: `<p>Only pods labelled <code>role: frontend</code> (and the playground) may reach echo. Test from a client pod:</p>
+      <p><code>kubectl apply -f manifests/extras/curl-client.yaml</code><br><code>kubectl -n workshop exec curl -- curl -s -m 3 http://echo</code><br>then remove the label with <code>kubectl -n workshop label pod curl role-</code> and try again.</p>`,
+    tasks: [{ t: 'Apply the NetworkPolicy', ok: (s) => s.netpols.length > 0 }],
+    notes: [
+      { re: /podSelector:/, t: '<b>podSelector</b>: which pods this policy protects.' },
+      { re: /ingress:/, t: '<b>ingress.from</b>: who may connect. Once a policy selects a pod, everything not listed is denied.' },
+    ],
+    watch: 'Needs a network plugin that enforces policies (kind does).',
+  },
 ];
 
-function renderSteps() {
-  const s = S.state;
-  const ol = $('#steps');
-  let doneCount = 0;
-  ol.innerHTML = STEPS.map((st, i) => {
-    const done = s && safe(() => st.done(s));
-    if (done) doneCount++;
-    return `<li data-i="${i}" class="${i === S.stepIdx ? 'active' : ''} ${done ? 'done' : ''}">
-      <span class="num">${done ? '✓' : i + 1}</span>
-      <div><div class="t">${esc(st.t)}</div><div class="d">${esc(st.d)}${st.tpl ? `<br><code>${esc(st.tpl)}</code> loaded in the editor ↓` : ''}</div></div></li>`;
-  }).join('');
-  $('#lab-progress').textContent = `${doneCount}/${STEPS.length}`;
+// Panels unlocked by every step up to the furthest one reached.
+function features() {
+  if (S.showAll) return new Set(['all']);
+  const f = new Set();
+  STEPS.slice(0, S.maxStep + 1).forEach((st) => (st.unlock || []).forEach((u) => f.add(u)));
+  return f;
 }
-function safe(f) { try { return f(); } catch { return false; } }
-$('#steps').addEventListener('click', (e) => {
-  const li = e.target.closest('li');
-  if (!li) return;
-  S.stepIdx = Number(li.dataset.i);
-  localStorageSet('step', S.stepIdx);
-  const st = STEPS[S.stepIdx];
-  if (st.tpl) loadTemplate(st.tpl);
-  renderSteps();
+const has = (feat) => { const f = features(); return f.has('all') || f.has(feat); };
+
+// ======================================================================
+// Stepper + step card
+// ======================================================================
+function stepDone(st, s) {
+  if (!s) return false;
+  return st.tasks.every((t) => taskOk(t, s));
+}
+function taskOk(t, s) {
+  if (t.manual) return !!S.flags['manual.' + t.manual];
+  try { return !!t.ok(s); } catch { return false; }
+}
+
+function renderStepper() {
+  const s = S.state;
+  const chapters = [];
+  STEPS.forEach((st, i) => {
+    let c = chapters.find((x) => x.name === st.chapter);
+    if (!c) chapters.push((c = { name: st.chapter, steps: [] }));
+    c.steps.push(i);
+  });
+  $('#stepper').innerHTML = chapters.map((c) => `
+    <div class="chapter ${c.steps.includes(S.step) ? 'current' : ''}">
+      <span class="chapter-name">${esc(c.name)}</span>
+      <div class="pills">${c.steps.map((i) => {
+        const st = STEPS[i];
+        // once earned, a step stays ticked: later steps (the HPA!) legitimately change replicas
+        if (s?.namespacePhase === 'Active' && Date.now() > (S.ignoreTicksUntil || 0) && stepDone(st, s)) flag('done.' + i);
+        const done = !!S.flags['done.' + i];
+        return `<button class="pill ${i === S.step ? 'active' : ''} ${done ? 'done' : ''} ${i > S.maxStep ? 'ahead' : ''}" data-step="${i}" title="${i + 1}. ${esc(st.title)}">${done ? '✓' : i + 1}</button>`;
+      }).join('')}</div>
+    </div>`).join('');
+}
+$('#stepper').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-step]');
+  if (b) goStep(Number(b.dataset.step));
 });
 
-// ---------------- editor ----------------
-async function loadTemplates() {
-  S.templates = await api('GET', '/api/templates');
-  $('#tpl-select').innerHTML = `<option value="">templates…</option>` + S.templates.map((t) => `<option>${esc(t.name)}</option>`).join('');
-}
-function loadTemplate(name) {
-  const t = S.templates.find((x) => x.name === name);
-  if (!t) return;
-  $('#yaml').value = t.yaml;
-  $('#yaml').scrollTop = 0;
-  $('#tpl-select').value = name;
-  $('#apply-hint').textContent = `kubectl apply -f manifests/${name}`;
-  renderHighlight();
+function goStep(i) {
+  i = Math.max(0, Math.min(STEPS.length - 1, i));
+  S.step = i;
+  S.maxStep = Math.max(S.maxStep, i);
+  store.set('step', S.step);
+  store.set('maxStep', S.maxStep);
+  const st = STEPS[i];
+  if (st.file) openFile(st.file);
+  setTab('yours');
+  renderStepCard(true);
+  renderStepper();
+  applyGates();
+  renderEditorDecor();
+  window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
-// ---- YAML syntax highlighting (tiny, line-based; good enough for Kubernetes manifests) ----
+function renderStepCard(full = false) {
+  const st = STEPS[S.step];
+  const s = S.state;
+  if (full) {
+    $('#step-eyebrow').textContent = `${st.chapter} · step ${S.step + 1} of ${STEPS.length}`;
+    $('#step-title').textContent = st.title;
+    $('#step-intro').innerHTML = st.intro;
+    $('#step-watch').innerHTML = st.watch ? `<b>Watch:</b> ${esc(st.watch)}` : '';
+    $('#btn-prev').disabled = S.step === 0;
+    $('#btn-next').hidden = S.step === STEPS.length - 1;
+    $('#btn-solution').hidden = !st.solution;
+  }
+  $('#step-tasks').innerHTML = st.tasks.map((t, i) => {
+    const ok = s && taskOk(t, s);
+    const box = t.manual
+      ? `<input type="checkbox" data-manual="${esc(t.manual)}" ${ok ? 'checked' : ''} aria-label="${esc(t.t)}" />`
+      : `<span class="tick" aria-hidden="true">${ok ? '✓' : ''}</span>`;
+    return `<li class="${ok ? 'ok' : ''}">${box}<span>${esc(t.t)}</span></li>`;
+  }).join('');
+  const done = stepDone(st, s);
+  $('#btn-next').classList.toggle('primary', done);
+  $('#btn-next').classList.toggle('pulse', done);
+  $('#step-card').classList.toggle('complete', done);
+}
+$('#step-tasks').addEventListener('change', (e) => {
+  const m = e.target.dataset.manual;
+  if (m) { flag('manual.' + m, e.target.checked); renderStepCard(); renderStepper(); }
+});
+$('#btn-prev').addEventListener('click', () => goStep(S.step - 1));
+$('#btn-next').addEventListener('click', () => goStep(S.step + 1));
+
+// Show or hide panels for the current unlocks; flash panels that just appeared.
+const seenFeatures = new Set(store.get('seenFeatures', []));
+function applyGates() {
+  for (const el of $$('.gated')) {
+    const f = el.dataset.feature;
+    const show = has(f);
+    if (show && el.hidden && !seenFeatures.has(f)) {
+      el.classList.add('just-unlocked');
+      setTimeout(() => el.classList.remove('just-unlocked'), 2400);
+      seenFeatures.add(f);
+      store.set('seenFeatures', [...seenFeatures]);
+    }
+    el.hidden = !show;
+  }
+  $('#ns-wrap').hidden = !S.showAll;
+  $('#legend').hidden = !has('pods');
+  renderPresets();
+}
+$('#show-all').checked = S.showAll;
+$('#show-all').addEventListener('change', (e) => {
+  S.showAll = e.target.checked;
+  store.set('showAll', S.showAll);
+  applyGates();
+  if (S.state) render();
+});
+
+// ======================================================================
+// YAML editor: highlighting, line numbers, change markers and step notes
+// ======================================================================
+function openFile(file) {
+  if (S.file && S.file !== file) S.buf[S.file] = $('#yaml').value;
+  S.file = file;
+  store.set('file', file);
+  $('#yaml').value = S.buf[file] ?? S.templates[file] ?? '';
+  $('#yaml').scrollTop = 0;
+  $('#file-select').value = file;
+  $('#apply-hint').textContent = `kubectl apply -f manifests/${file}`;
+  renderEditorDecor();
+}
+function onEdit() {
+  S.buf[S.file] = $('#yaml').value;
+  store.set('buf', S.buf);
+  renderEditorDecor();
+  renderStepCard();
+}
+$('#file-select').addEventListener('change', (e) => { openFile(e.target.value); if (S.tab === 'live') loadLive(); });
+$('#yaml').addEventListener('input', onEdit);
+$('#yaml').addEventListener('keydown', (e) => {
+  if (e.key === 'Tab') {
+    e.preventDefault();
+    const ta = e.target, s = ta.selectionStart;
+    ta.setRangeText('  ', s, ta.selectionEnd, 'end');
+    onEdit();
+  }
+  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') applyYaml(false);
+});
+$('#yaml').addEventListener('scroll', syncScroll);
+new ResizeObserver(syncScroll).observe($('#yaml'));
+function syncScroll() {
+  const ta = $('#yaml');
+  $('#yaml-hl code').style.transform = `translate(${-ta.scrollLeft}px, ${-ta.scrollTop}px)`;
+  $('#gutter').style.transform = `translateY(${-ta.scrollTop}px)`;
+}
+
+// --- highlighting (line-based; good enough for Kubernetes manifests) ---
 const isNum = (t) => /^[-+]?(\d[\d_]*(\.\d*)?([eE][-+]?\d+)?|0x[\da-fA-F]+|\.inf|\.nan)$/.test(t);
 const isBool = (t) => /^(true|false|null|~|yes|no|on|off)$/i.test(t);
 const span = (cls, t) => `<span class="${cls}">${esc(t)}</span>`;
 function scalar(t, key) {
   const core = t.trim();
   if (!core) return esc(t);
-  const lead = t.slice(0, t.indexOf(core)), trail = t.slice(t.indexOf(core) + core.length);
+  const at = t.indexOf(core);
   let cls = 'y-str';
   if (key === 'kind' || key === 'apiVersion') cls = 'y-kind';
   else if (isNum(core)) cls = 'y-num';
   else if (isBool(core)) cls = 'y-bool';
-  else if (/^[&*][\w-]+$/.test(core)) cls = 'y-anchor';
-  return esc(lead) + span(cls, core) + esc(trail);
+  return esc(t.slice(0, at)) + span(cls, core) + esc(t.slice(at + core.length));
 }
 function splitComment(v) {
   let q = null;
@@ -106,18 +417,16 @@ function splitComment(v) {
 const FLOW = /("(?:[^"\\]|\\.)*"?|'[^']*'?)|([{}\[\],])|([^\s{}\[\],:"'][^{}\[\],:]*?)(\s*:)(?=\s|[{}\[\],]|$)|([^{}\[\],"']+)/g;
 function value(v, key) {
   const [body, comment] = splitComment(v);
-  let out;
   const t = body.trim();
+  let out;
   if (/^[|>][-+]?\d*$/.test(t)) out = esc(body.replace(t, '')) + span('y-punc', t);
-  else if (/^["']/.test(t) && !/^[{\[]/.test(t)) out = esc(body.slice(0, body.indexOf(t))) + span('y-str', t) + esc(body.slice(body.indexOf(t) + t.length));
-  else if (/^[{\[]/.test(t)) {
-    out = body.replace(FLOW, (m, str, punc, k, colon, plain) =>
-      str ? span('y-str', str) : punc ? span('y-punc', punc) : k ? span('y-key', k) + span('y-punc', colon) : scalar(plain));
-  } else out = scalar(body, key);
+  else if (/^["']/.test(t)) { const at = body.indexOf(t); out = esc(body.slice(0, at)) + span('y-str', t) + esc(body.slice(at + t.length)); }
+  else if (/^[{\[]/.test(t)) out = body.replace(FLOW, (m, str, punc, k, colon, plain) => (str ? span('y-str', str) : punc ? span('y-punc', punc) : k ? span('y-key', k) + span('y-punc', colon) : scalar(plain)));
+  else out = scalar(body, key);
   return out + (comment ? span('y-com', comment) : '');
 }
-function highlightYaml(text) {
-  let block = -1; // indentation of an open | or > block scalar
+function highlightLines(text) {
+  let block = -1;
   return text.split('\n').map((line) => {
     const indent = line.match(/^\s*/)[0].length;
     if (block >= 0) {
@@ -125,9 +434,8 @@ function highlightYaml(text) {
       block = -1;
     }
     if (/^(---|\.\.\.)(\s|$)/.test(line)) return span('y-doc', line);
-    const m = line.match(/^(\s*)((?:-(?:\s+|$))*)(.*)$/);
-    const [, sp, dashes, rest] = m;
-    let out = esc(sp) + (dashes ? span('y-punc', dashes) : '');
+    const [, sp, dashes, rest] = line.match(/^(\s*)((?:-(?:\s+|$))*)(.*)$/);
+    const out = esc(sp) + (dashes ? span('y-punc', dashes) : '');
     if (rest.startsWith('#')) return out + span('y-com', rest);
     const kv = rest.match(/^("[^"]*"|'[^']*'|[^\s#'"{\[][^:#]*?)(\s*:)(\s+|$)(.*)$/);
     if (kv) {
@@ -136,83 +444,109 @@ function highlightYaml(text) {
       return out + span('y-key', k) + span('y-punc', colon) + esc(gap) + value(v, k);
     }
     return out + value(rest);
-  }).join('\n');
+  });
 }
-function renderHighlight() {
-  const ta = $('#yaml');
-  // trailing newline needs a character after it, or the last empty line has no height
-  $('#yaml-hl code').innerHTML = highlightYaml(ta.value) + '\n ';
-  syncHighlightScroll();
-}
-function syncHighlightScroll() {
-  const ta = $('#yaml');
-  $('#yaml-hl code').style.transform = `translate(${-ta.scrollLeft}px, ${-ta.scrollTop}px)`;
-}
-$('#yaml').addEventListener('scroll', syncHighlightScroll);
-new ResizeObserver(syncHighlightScroll).observe($('#yaml'));
-$('#tpl-select').addEventListener('change', (e) => e.target.value && loadTemplate(e.target.value));
-$('#yaml').addEventListener('keydown', (e) => {
-  if (e.key === 'Tab') {
-    e.preventDefault();
-    const ta = e.target, s = ta.selectionStart;
-    ta.setRangeText('  ', s, ta.selectionEnd, 'end');
-    renderHighlight();
+
+// --- which lines changed since the last Apply (LCS over lines) ---
+function changedLines(now, base) {
+  const a = now.split('\n'), b = base.split('\n');
+  const n = a.length, m = b.length;
+  if (n * m > 400000) return new Set();
+  const dp = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+  const changed = new Set();
+  let i = 0, j = 0;
+  while (i < n && j < m) {
+    if (a[i] === b[j]) { i++; j++; }
+    else if (dp[i + 1][j] >= dp[i][j + 1]) changed.add(i++);
+    else j++;
   }
-  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') applyYaml();
+  while (i < n) changed.add(i++);
+  return changed;
+}
+
+// --- notes: find the line each note of the current step points at ---
+function noteLines(text) {
+  const st = STEPS[S.step];
+  if (!st.notes || (st.file && st.file !== S.file)) return [];
+  const lines = text.split('\n');
+  return st.notes.map((note, k) => {
+    let seen = 0, line = -1;
+    for (let i = 0; i < lines.length; i++) if (note.re.test(lines[i]) && seen++ === (note.nth || 0)) { line = i; break; }
+    return { ...note, line, n: k + 1 };
+  });
+}
+
+function renderEditorDecor() {
+  const text = $('#yaml').value;
+  const base = S.applied[S.file];
+  const changed = base != null ? changedLines(text, base) : new Set();
+  const notes = noteLines(text);
+  const noteAt = new Map(notes.filter((n) => n.line >= 0).map((n) => [n.line, n]));
+  const lines = highlightLines(text);
+  $('#yaml-hl code').innerHTML = lines.map((h, i) => `<div class="ln${changed.has(i) ? ' chg' : ''}${noteAt.has(i) ? ' noted' : ''}${i === S.flashLine ? ' flash' : ''}">${h || ' '}</div>`).join('') + '<div class="ln"> </div>';
+  $('#gutter').innerHTML = lines.map((_, i) => {
+    const n = noteAt.get(i);
+    return `<div class="g${changed.has(i) ? ' chg' : ''}">${n ? `<button class="badge" data-note="${n.n}" title="Note ${n.n}">${n.n}</button>` : `<span>${i + 1}</span>`}</div>`;
+  }).join('') + '<div class="g"></div>';
+
+  // sync status
+  const edited = text !== (S.templates[S.file] ?? text);
+  let status;
+  if (base == null) status = `<span class="dot info"></span> Not applied yet${edited ? ' · edited' : ''}`;
+  else if (text === base) status = `<span class="dot ok"></span> The cluster has this version (you applied it)`;
+  else status = `<span class="dot warn"></span> <b>${changed.size} changed line${changed.size === 1 ? '' : 's'}</b> since your last Apply. The cluster doesn’t know yet: press Apply.`;
+  $('#sync-status').innerHTML = status;
+  $('#btn-revert').disabled = !edited;
+
+  // notes list
+  $('#notes').innerHTML = notes.length
+    ? `<li class="notes-h">What to look at in this file</li>` + notes.map((n) => `<li data-note="${n.n}" class="${n.line < 0 ? 'missing' : ''}"><span class="badge">${n.n}</span><span>${n.t}${n.line < 0 ? ' <i>(line not found: did you edit it away?)</i>' : ''}</span></li>`).join('')
+    : '';
+  syncScroll();
+}
+function jumpToNote(k) {
+  const n = noteLines($('#yaml').value).find((x) => x.n === k);
+  if (!n || n.line < 0) return;
+  const ta = $('#yaml');
+  const lh = parseFloat(getComputedStyle(ta).lineHeight);
+  ta.scrollTop = Math.max(0, n.line * lh - ta.clientHeight / 3);
+  S.flashLine = n.line;
+  renderEditorDecor();
+  $$('#notes li').forEach((li) => li.classList.toggle('active', Number(li.dataset.note) === k));
+  clearTimeout(S.flashTimer);
+  S.flashTimer = setTimeout(() => { S.flashLine = null; renderEditorDecor(); }, 1600);
+}
+$('#notes').addEventListener('click', (e) => { const li = e.target.closest('[data-note]'); if (li) jumpToNote(Number(li.dataset.note)); });
+$('#gutter').addEventListener('click', (e) => { const b = e.target.closest('[data-note]'); if (b) jumpToNote(Number(b.dataset.note)); });
+
+$('#btn-revert').addEventListener('click', () => {
+  $('#yaml').value = S.templates[S.file] ?? '';
+  onEdit();
+  toast(`Reverted ${S.file} to the original`);
 });
-$('#yaml').addEventListener('input', () => {
-  $('#apply-hint').textContent = 'kubectl apply -f -';
-  renderHighlight();
+$('#btn-solution').addEventListener('click', () => {
+  const sol = STEPS[S.step].solution;
+  if (!sol || !S.templates[sol]) return;
+  $('#yaml').value = S.templates[sol];
+  onEdit();
+  toast('Loaded the solution. Lines that differ from what you applied are marked.');
 });
 
-// ---------------- reset ----------------
-// Two clicks (arm, then confirm) instead of a browser confirm() dialog.
-let resetArmedAt = 0;
-let resetTimer;
-const RESET_LABEL = '⟲ Reset lab';
-$('#btn-reset').addEventListener('click', async () => {
-  const btn = $('#btn-reset');
-  if (Date.now() - resetArmedAt > 4000) {
-    resetArmedAt = Date.now();
-    btn.textContent = `Click again to delete “${S.ns}”`;
-    clearTimeout(resetTimer);
-    resetTimer = setTimeout(() => (btn.textContent = RESET_LABEL), 4000);
-    return;
-  }
-  resetArmedAt = 0;
-  clearTimeout(resetTimer);
-  btn.textContent = RESET_LABEL;
-  const ns = S.ns;
-  try {
-    const r = await api('POST', '/api/reset', { ns });
-    activity(`kubectl delete namespace ${ns}`, r.deleted ? `namespace "${ns}" deleted` : `namespace "${ns}" did not exist`);
-    S.sentOnce = false;
-    S.killedPod = false;
-    S.stepIdx = 0;
-    localStorageSet('step', 0);
-    S.hpaHistory = [];
-    S.drawerPod = null;
-    $('#drawer').hidden = true;
-    $('#response').textContent = '—';
-    $('#single-status').textContent = '';
-    loadTemplate('00-namespace.yaml');
-    toast(r.deleted ? `Deleting namespace ${ns} and everything in it…` : `Nothing to delete in ${ns}; lab steps restarted`);
-    refresh();
-  } catch (e) {
-    toast(e.message, true);
-  }
-});
-
-async function applyYaml(del = false) {
+async function applyYaml(del) {
   const yaml = $('#yaml').value;
-  const file = $('#tpl-select').value;
-  const cmd = `kubectl ${del ? 'delete' : 'apply'} -f ${file ? 'manifests/' + file : '- <<EOF … EOF'}`;
+  const cmd = `kubectl ${del ? 'delete' : 'apply'} -f manifests/${S.file}`;
   try {
     const res = await api('POST', del ? '/api/delete' : '/api/apply', { yaml, ns: S.ns });
     const ok = res.every((r) => r.ok);
+    if (ok && !del) S.applied[S.file] = yaml;
+    if (ok && del) delete S.applied[S.file];
+    store.set('applied', S.applied);
     activity(cmd, res.map((r) => `${r.ref.toLowerCase()} ${r.ok ? (del ? 'deleted' : 'configured') : '✗ ' + r.msg}`).join('\n'), ok);
-    toast(ok ? `${del ? 'Deleted' : 'Applied'} ${res.length} object(s)` : res.find((r) => !r.ok).msg, !ok);
+    toast(ok ? `${del ? 'Deleted' : 'Applied'} ${res.map((r) => r.ref).join(', ')}` : res.find((r) => !r.ok).msg, !ok);
+    renderEditorDecor();
     refresh();
+    if (S.tab === 'live') setTimeout(loadLive, 600);
   } catch (e) {
     activity(cmd, e.message, false);
     toast(e.message, true);
@@ -221,14 +555,49 @@ async function applyYaml(del = false) {
 $('#btn-apply').addEventListener('click', () => applyYaml(false));
 $('#btn-delete').addEventListener('click', () => applyYaml(true));
 
+// --- "Cluster's copy": what the API server stored ---
+function setTab(tab) {
+  S.tab = tab;
+  $$('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+  $('#pane-yours').hidden = tab !== 'yours';
+  $('#pane-live').hidden = tab !== 'live';
+  if (tab === 'live') loadLive();
+}
+$$('.tab').forEach((b) => b.addEventListener('click', () => setTab(b.dataset.tab)));
+async function loadLive() {
+  try {
+    const res = await api('POST', '/api/live', { yaml: $('#yaml').value, ns: S.ns });
+    const rows = [];
+    res.forEach((r, i) => {
+      if (i) rows.push({ t: '---', tag: 'sep' });
+      rows.push({ t: `# ${r.ref}${r.found ? ': as stored in the cluster' : ': not in the cluster. Apply it first.'}`, tag: 'sep' });
+      if (r.found) rows.push(...r.lines);
+    });
+    const hl = highlightLines(rows.map((r) => r.t).join('\n'));
+    const keep = $('#live-view').scrollTop;
+    $('#live-view code').innerHTML = hl.map((h, i) => `<div class="ln tag-${rows[i].tag}">${h || ' '}</div>`).join('');
+    $('#live-gutter').innerHTML = rows.map((r, i) => `<div class="g tag-${r.tag}"><span>${i + 1}</span></div>`).join('');
+    $('#live-view').scrollTop = keep;
+    syncLiveScroll();
+  } catch (e) {
+    $('#live-view code').textContent = e.message;
+  }
+}
+function syncLiveScroll() { $('#live-gutter').style.transform = `translateY(${-$('#live-view').scrollTop}px)`; }
+$('#live-view').addEventListener('scroll', syncLiveScroll);
+
+// ======================================================================
+// Activity, toast, polling
+// ======================================================================
 function activity(cmd, result, ok = true) {
+  const box = $('#activity');
+  if (box.querySelector('.muted')) box.innerHTML = '';
   const el = document.createElement('div');
   el.className = `a ${ok ? 'ok' : 'err'}`;
   el.innerHTML = `<div class="cmd">${esc(cmd)}</div>${result ? `<div class="res">${esc(result)}</div>` : ''}`;
-  $('#activity').prepend(el);
-  while ($('#activity').children.length > 40) $('#activity').lastChild.remove();
+  box.prepend(el);
+  while (box.children.length > 40) box.lastChild.remove();
 }
-
 let toastTimer;
 function toast(msg, err) {
   const t = $('#toast');
@@ -239,16 +608,16 @@ function toast(msg, err) {
   toastTimer = setTimeout(() => (t.hidden = true), 3500);
 }
 
-// ---------------- polling ----------------
 let inflight = false;
+let liveTick = 0;
 async function refresh() {
   if (inflight) return;
   inflight = true;
   try {
-    const s = await api('GET', `/api/state?ns=${encodeURIComponent(S.ns)}`);
-    S.state = s;
+    S.state = await api('GET', `/api/state?ns=${encodeURIComponent(S.ns)}`);
     render();
-  } catch (e) {
+    if (S.tab === 'live' && ++liveTick % 3 === 0) loadLive();
+  } catch {
     $('#chip-mode').textContent = 'disconnected';
     $('#chip-mode').className = 'chip warn';
   } finally {
@@ -258,14 +627,17 @@ async function refresh() {
 
 function render() {
   const s = S.state;
+  const l = s.load;
+  if (l && l.done > 100) { flag('loadRan'); if (l.opts.keepAlive) flag('keepAliveRan'); if (/work/.test(l.opts.path) && l.opts.rps) flag('hpaLoad'); }
   renderHeader(s);
   renderTopology(s);
-  renderWorkloads(s);
-  renderTrafficTargets(s);
-  renderLoad(s.load);
-  renderHpa(s);
-  renderEvents(s);
-  renderSteps();
+  if (has('workloads')) renderWorkloads(s);
+  if (has('request')) renderTrafficTargets(s);
+  if (has('load')) renderLoad(l);
+  if (has('hpa')) renderHpa(s);
+  if (has('events')) renderEvents(s);
+  renderStepCard();
+  renderStepper();
   if (S.drawerPod) renderDrawer();
 }
 
@@ -283,48 +655,46 @@ function renderHeader(s) {
     sel.innerHTML = list.map((n) => `<option ${n === S.ns ? 'selected' : ''}>${esc(n)}</option>`).join('');
     sel.dataset.list = list.join();
   }
-  $('#traffic-route').textContent = c.inCluster ? 'direct via kube-proxy' : c.mock ? 'simulated' : 'via API-server proxy';
+  $('#traffic-route').textContent = c.inCluster ? 'straight through kube-proxy' : c.mock ? 'simulated' : 'via the API server’s proxy';
 }
 $('#ns-select').addEventListener('change', (e) => {
   S.ns = e.target.value;
-  localStorageSet('ns', S.ns);
+  store.set('ns', S.ns);
   S.podEls.clear();
   $('#nodes').innerHTML = '';
   S.hpaHistory = [];
   refresh();
 });
 
-// ---------------- topology ----------------
+// ======================================================================
+// Cluster view
+// ======================================================================
 function podClass(p) {
   if (p.status === 'Terminating') return 'st-gone';
   if (/Err|Crash|BackOff|Unschedulable|Fail|OOM/.test(p.status)) return 'st-bad';
   if (p.status === 'Running') return p.ready ? 'st-ok' : 'st-warn';
   return 'st-info';
 }
-function short(name, dep) {
-  return dep && name.startsWith(dep + '-') ? name.slice(dep.length + 1) : name;
-}
+const short = (name, d) => (d && name.startsWith(d + '-') ? name.slice(d.length + 1) : name);
 
 function renderTopology(s) {
   const hits = s.hits || {};
-  // services
-  const svcRow = $('#svc-row');
-  svcRow.innerHTML = s.services.map((svc) => {
-    const ready = svc.endpoints.filter((e) => e.ready).length;
-    const ports = svc.ports.map((p) => `${p.port}→${p.targetPort}${p.nodePort ? ` · node:${p.nodePort}` : ''}`).join(', ');
-    return `<div class="svc ${ready ? '' : 'empty'} ${S.selectedSvc === svc.name ? 'selected' : ''}" data-svc="${esc(svc.name)}">
-      <div class="kind">Service · ${esc(svc.type)}</div>
-      <div class="name">${esc(svc.name)}</div>
-      <div class="meta">${esc(svc.clusterIP)} · ${esc(ports)}</div>
-      <div class="meta">selector: ${esc(Object.entries(svc.selector).map(([k, v]) => `${k}=${v}`).join(',') || '—')}</div>
-      <div class="ep ${ready ? '' : 'muted'}">${ready}/${svc.endpoints.length} endpoints ready</div>
+  const showSvc = has('services') || has('request');
+  $('#svc-row').innerHTML = (showSvc ? s.services : []).map((x) => {
+    const ready = readyEps(x);
+    const ports = x.ports.map((p) => `${p.port}→${p.targetPort}${p.nodePort ? ` · node:${p.nodePort}` : ''}`).join(', ');
+    return `<div class="svc ${ready ? '' : 'empty'} ${S.selectedSvc === x.name ? 'selected' : ''}" data-svc="${esc(x.name)}">
+      <div class="kind">Service · ${esc(x.type)}</div>
+      <div class="name">${esc(x.name)}</div>
+      <div class="meta">${esc(x.clusterIP)} · ${esc(ports)}</div>
+      <div class="meta">selector: ${esc(Object.entries(x.selector).map(([k, v]) => `${k}=${v}`).join(',') || '—')}</div>
+      <div class="ep ${ready ? '' : 'muted'}">${ready}/${x.endpoints.length} endpoints ready</div>
     </div>`;
   }).join('');
 
-  // nodes (stable DOM so pods can animate in/out)
   const nodesEl = $('#nodes');
-  const workerFirst = [...s.nodes].sort((a, b) => (a.roles.includes('control-plane') ? 1 : 0) - (b.roles.includes('control-plane') ? 1 : 0) || a.name.localeCompare(b.name));
-  for (const n of workerFirst) {
+  const ordered = [...s.nodes].sort((a, b) => (a.roles.includes('control-plane') ? 1 : 0) - (b.roles.includes('control-plane') ? 1 : 0) || a.name.localeCompare(b.name));
+  for (const n of ordered) {
     let el = nodesEl.querySelector(`[data-node="${CSS.escape(n.name)}"]`);
     if (!el) {
       el = document.createElement('div');
@@ -357,7 +727,7 @@ function renderTopology(s) {
     el.className = `pod ${podClass(p)} ${hits[p.name] ? 'hot' : ''}`;
     el.style.setProperty('--c', p.color || '#4f7cff');
     el.querySelector('.nm').textContent = short(p.name, p.deployment);
-    el.title = `${p.name}\n${p.image || ''}\nversion ${p.version || '?'}`;
+    el.title = `${p.name}\n${p.image || ''}\nversion ${p.version || '?'}\nclick for details`;
     el.querySelector('.st').textContent = `${p.status}${p.restarts ? ` ↻${p.restarts}` : ''}${p.version ? ` · ${p.version}` : ''}`;
     el.querySelector('.ip').textContent = p.ip || '';
     const lim = p.cpuLimM || p.cpuReqM * 2 || 1000;
@@ -373,25 +743,28 @@ function renderTopology(s) {
   nodesEl.querySelectorAll('.node').forEach((n) => (n.querySelector('.empty-node').style.display = n.querySelector('.pod') ? 'none' : ''));
 
   let empty = $('#topo .topo-empty');
-  if (!s.pods.length && !s.services.length) {
+  let msg = '';
+  if (s.namespacePhase === 'Terminating') msg = `Namespace <code>${esc(S.ns)}</code> is being deleted. Wait until this message disappears before applying it again.`;
+  else if (!s.namespaces.includes(S.ns)) msg = `These are your cluster’s nodes. Namespace <code>${esc(S.ns)}</code> doesn’t exist yet.`;
+  else if (!s.pods.length && !s.services.length) msg = `Namespace <code>${esc(S.ns)}</code> exists and is empty.`;
+  if (msg) {
     if (!empty) { empty = document.createElement('div'); empty.className = 'topo-empty'; $('#topo').appendChild(empty); }
-    empty.innerHTML = s.namespaces.includes(S.ns) ? `Namespace <code>${esc(S.ns)}</code> is empty — follow the lab steps on the left.` : `Namespace <code>${esc(S.ns)}</code> does not exist yet. Apply <code>00-namespace.yaml</code>.`;
+    empty.innerHTML = msg;
   } else if (empty) empty.remove();
 
   requestAnimationFrame(() => drawWires(s));
 }
 
 function drawWires(s) {
-  const svg = $('#wires');
   const box = $('#topo').getBoundingClientRect();
   const hits = s.hits || {};
   let out = '';
-  for (const svc of s.services) {
-    const se = $(`#svc-row [data-svc="${CSS.escape(svc.name)}"]`);
+  for (const x of s.services) {
+    const se = $(`#svc-row [data-svc="${CSS.escape(x.name)}"]`);
     if (!se) continue;
     const sr = se.getBoundingClientRect();
     const x1 = sr.left + sr.width / 2 - box.left, y1 = sr.bottom - box.top;
-    for (const ep of svc.endpoints) {
+    for (const ep of x.endpoints) {
       const pe = S.podEls.get(ep.pod);
       if (!pe || !pe.isConnected) continue;
       const pr = pe.getBoundingClientRect();
@@ -406,13 +779,13 @@ function drawWires(s) {
       }
     }
   }
-  svg.innerHTML = out;
+  $('#wires').innerHTML = out;
 }
 window.addEventListener('resize', () => S.state && drawWires(S.state));
 
 $('#svc-row').addEventListener('click', (e) => {
   const el = e.target.closest('[data-svc]');
-  if (!el) return;
+  if (!el || !has('request')) return;
   S.selectedSvc = el.dataset.svc;
   $('#svc-select').value = S.selectedSvc;
   renderPorts();
@@ -428,12 +801,12 @@ $('#nodes').addEventListener('click', (e) => {
   loadLogs();
 });
 
-// ---------------- pod drawer ----------------
+// ---- pod drawer ----
 function renderDrawer() {
   const p = S.state?.pods.find((x) => x.name === S.drawerPod);
   $('#drawer-title').textContent = `Pod ${S.drawerPod}`;
   if (!p) {
-    $('#drawer-body').innerHTML = `<p class="muted">This pod is gone. Kubernetes doesn't resurrect pods — the ReplicaSet makes <i>new</i> ones with new names and IPs.</p>`;
+    $('#drawer-body').innerHTML = `<p class="muted">This pod is gone. Kubernetes doesn’t bring pods back: the ReplicaSet makes <i>new</i> ones, with new names and IPs.</p>`;
     return;
   }
   const labels = Object.entries(p.labels).map(([k, v]) => `<span class="tag">${esc(k)}=${esc(v)}</span>`).join('');
@@ -447,20 +820,17 @@ function renderDrawer() {
       <dt>owner</dt><dd>${esc(p.replicaset ? `ReplicaSet/${p.replicaset}` : '— (bare pod)')}</dd>
       <dt>restarts</dt><dd>${p.restarts}</dd>
       <dt>cpu</dt><dd>${p.usage ? `${Math.round(p.usage.cpuM)}m used / ${p.cpuReqM}m requested / ${p.cpuLimM}m limit` : 'no metrics'}</dd>
-      <dt>memory</dt><dd>${p.usage ? `${Math.round(p.usage.memMi)} Mi` : '—'}</dd>
       <dt>labels</dt><dd class="tags">${labels}</dd>
     </dl>
-    <div class="row gap">
-      <button class="btn danger" id="d-del">Delete pod</button>
-      <button class="btn ghost" id="d-logs">Refresh logs</button>
-    </div>
-    <div class="sub-h">logs — kubectl logs ${esc(p.name)}</div>
+    ${has('poddelete') ? `<div class="row gap"><button class="btn danger" id="d-del">Delete pod</button><button class="btn ghost" id="d-logs">Refresh logs</button></div>` : `<div class="row gap"><button class="btn ghost" id="d-logs">Refresh logs</button></div>`}
+    <div class="sub-h">logs · kubectl logs ${esc(p.name)} -n ${esc(S.ns)}</div>
     <pre class="logs">${esc(S.drawerLogs ?? 'loading…')}</pre>`;
-  $('#d-del').onclick = async () => {
+  const del = $('#d-del');
+  if (del) del.onclick = async () => {
     try {
       await api('POST', '/api/pod/delete', { ns: S.ns, name: p.name });
       activity(`kubectl -n ${S.ns} delete pod ${p.name}`, `pod "${p.name}" deleted`);
-      S.killedPod = true;
+      flag('killedPod');
       refresh();
     } catch (e) { toast(e.message, true); }
   };
@@ -473,7 +843,9 @@ async function loadLogs() {
 }
 $('#drawer-close').addEventListener('click', () => { $('#drawer').hidden = true; S.drawerPod = null; });
 
-// ---------------- workloads ----------------
+// ======================================================================
+// Workloads
+// ======================================================================
 function renderWorkloads(s) {
   const parts = s.deployments.map((d) => {
     const rss = s.replicasets.filter((r) => r.deployment === d.name && (r.replicas > 0 || r.ready > 0)).sort((a, b) => b.revision - a.revision);
@@ -483,62 +855,60 @@ function renderWorkloads(s) {
         <span class="kind">Deployment</span><span class="name">${esc(d.name)}</span>
         <span class="swatch" style="background:${esc(d.color || '#4f7cff')}"></span><span class="muted small">${esc(d.version || '')} · ${esc(d.image)}</span>
         <span class="grow"></span>
-        <span class="replicas" title="ready / desired">${d.ready}/${d.replicas} ready</span>
-        <span class="scale" title="${hpa ? 'An HPA manages replicas now — it may override you' : 'kubectl scale'}">
-          <button data-scale="${esc(d.name)}" data-by="-1">−</button><span>${d.replicas}</span><button data-scale="${esc(d.name)}" data-by="1">+</button>
-        </span>
-        <button class="btn small ghost" data-restart="${esc(d.name)}" title="kubectl rollout restart">restart</button>
+        <span class="replicas" title="ready / desired (spec.replicas)">${d.ready}/${d.replicas} ready</span>
+        ${has('restart') ? `<button class="btn small ghost" data-restart="${esc(d.name)}" title="kubectl rollout restart">restart</button>` : ''}
       </div>
       <div class="rs-list">${rss.map((r, i) => `<div class="${i === 0 ? 'cur' : ''}"><span class="swatch" style="background:${esc(r.color || '#4f7cff')}"></span> ReplicaSet ${esc(r.name)} · rev ${esc(r.revision)} · ${r.ready}/${r.replicas} ready${i === 0 ? '' : ' (old)'}</div>`).join('')}</div>
-      ${hpa ? `<div class="muted small">⚡ autoscaled by HPA/${esc(hpa.name)} (${hpa.min}–${hpa.max} replicas)</div>` : ''}
+      ${hpa ? `<div class="muted small">⚡ the HPA <b>${esc(hpa.name)}</b> now sets replicas (${hpa.min}–${hpa.max})</div>` : ''}
     </div>`;
   });
   const extras = [];
   if (s.configmaps.length) extras.push(`<div class="tags"><span class="muted small">ConfigMaps:</span>${s.configmaps.map((c) => `<span class="tag" title="${esc(JSON.stringify(c.data, null, 1))}">${esc(c.name)}</span>`).join('')}</div>`);
-  if (s.netpols.length) extras.push(`<div class="tags"><span class="muted small">NetworkPolicies:</span>${s.netpols.map((n) => `<span class="tag">${esc(n.name)} → ${esc(Object.entries(n.podSelector).map(([k, v]) => `${k}=${v}`).join(','))}</span>`).join('')}</div>`);
+  if (s.netpols.length) extras.push(`<div class="tags"><span class="muted small">NetworkPolicies:</span>${s.netpols.map((n) => `<span class="tag">${esc(n.name)}</span>`).join('')}</div>`);
   const bare = s.pods.filter((p) => !p.replicaset);
-  if (bare.length) extras.push(`<div class="tags"><span class="muted small">Bare pods (no controller — nobody recreates them):</span>${bare.map((p) => `<span class="tag">${esc(p.name)}</span>`).join('')}</div>`);
-  if (s.namespacePhase === 'Terminating') extras.push(`<div class="banner info">Namespace <code>${esc(S.ns)}</code> is being deleted. Kubernetes removes everything inside it first; this takes a few seconds. Wait until it is gone before applying <code>00-namespace.yaml</code> again.</div>`);
+  if (bare.length) extras.push(`<div class="tags"><span class="muted small">Bare pods (nobody recreates these):</span>${bare.map((p) => `<span class="tag">${esc(p.name)}</span>`).join('')}</div>`);
   if (s.errors?.length) extras.push(`<div class="banner">${s.errors.map(esc).join('<br>')}</div>`);
-  if (!s.metricsAvailable) extras.push(`<div class="banner">metrics-server is not installed, so CPU bars and the HPA have no data. Re-run the setup script, or see README.</div>`);
-  $('#workloads').innerHTML = parts.join('') + extras.join('') || '<span class="muted small">No Deployments in this namespace yet.</span>';
+  if (!s.metricsAvailable) extras.push(`<div class="banner">metrics-server is not installed, so CPU bars and the HPA have no data.</div>`);
+  $('#workloads').innerHTML = parts.join('') + extras.join('') || '<span class="muted small">No Deployments yet.</span>';
 }
 $('#workloads').addEventListener('click', async (e) => {
-  const b = e.target.closest('[data-scale]');
   const r = e.target.closest('[data-restart]');
+  if (!r) return;
   try {
-    if (b) {
-      const d = S.state.deployments.find((x) => x.name === b.dataset.scale);
-      const n = Math.max(0, d.replicas + Number(b.dataset.by));
-      await api('POST', '/api/scale', { ns: S.ns, name: d.name, replicas: n });
-      activity(`kubectl -n ${S.ns} scale deployment/${d.name} --replicas=${n}`, `deployment.apps/${d.name} scaled`);
-      refresh();
-    }
-    if (r) {
-      await api('POST', '/api/restart', { ns: S.ns, name: r.dataset.restart });
-      activity(`kubectl -n ${S.ns} rollout restart deployment/${r.dataset.restart}`, `deployment.apps/${r.dataset.restart} restarted`);
-      refresh();
-    }
+    await api('POST', '/api/restart', { ns: S.ns, name: r.dataset.restart });
+    activity(`kubectl -n ${S.ns} rollout restart deployment/${r.dataset.restart}`, `deployment.apps/${r.dataset.restart} restarted`);
+    flag('restarted');
+    refresh();
   } catch (err) { toast(err.message, true); }
 });
 
-// ---------------- traffic ----------------
+// ======================================================================
+// Traffic + load
+// ======================================================================
+function renderPresets() {
+  const ps = ['/'];
+  if (has('load')) ps.push('/work?ms=100');
+  if (has('chaos')) ps.push('/toggle-ready', '/crash');
+  const titles = { '/toggle-ready': 'Flip readiness on whichever pod answers', '/crash': 'Crash whichever pod answers', '/work?ms=100': 'Burn 100 ms of CPU, then answer' };
+  $('#presets').innerHTML = ps.map((p) => `<button data-p="${p}" title="${titles[p] || ''}">${p}</button>`).join('');
+}
+$('#presets').addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) $('#path').value = b.dataset.p; });
+
 function renderTrafficTargets(s) {
   const sel = $('#svc-select');
   const names = s.services.map((x) => x.name);
   if (sel.dataset.list !== names.join()) {
     if (!S.selectedSvc || !names.includes(S.selectedSvc)) S.selectedSvc = names.includes('echo') ? 'echo' : names[0];
-    sel.innerHTML = names.length ? names.map((n) => `<option ${n === S.selectedSvc ? 'selected' : ''}>${esc(n)}</option>`).join('') : '<option value="">(no services)</option>';
+    sel.innerHTML = names.length ? names.map((n) => `<option ${n === S.selectedSvc ? 'selected' : ''}>${esc(n)}</option>`).join('') : '<option value="">(no services yet)</option>';
     sel.dataset.list = names.join();
     renderPorts();
   }
 }
 function renderPorts() {
-  const svc = S.state?.services.find((x) => x.name === S.selectedSvc);
-  $('#port-select').innerHTML = (svc?.ports || []).map((p) => `<option value="${p.port}">${p.port}</option>`).join('');
+  const x = S.state?.services.find((v) => v.name === S.selectedSvc);
+  $('#port-select').innerHTML = (x?.ports || []).map((p) => `<option value="${p.port}">${p.port}</option>`).join('');
 }
 $('#svc-select').addEventListener('change', (e) => { S.selectedSvc = e.target.value; renderPorts(); render(); });
-$('#presets').addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) $('#path').value = b.dataset.p; });
 $('#conc').addEventListener('input', (e) => ($('#conc-val').textContent = e.target.value));
 $('#rps').addEventListener('input', (e) => ($('#rps-val').textContent = Number(e.target.value) ? `${e.target.value} req/s` : 'off — as fast as possible'));
 
@@ -552,28 +922,39 @@ function curlFor(t) {
   if (c?.inCluster || c?.mock) return `curl http://${t.service}.${t.ns}.svc.cluster.local${t.port === 80 ? '' : ':' + t.port}${t.path}`;
   return `kubectl get --raw "/api/v1/namespaces/${t.ns}/services/${t.service}:${t.port}/proxy${t.path}"`;
 }
-
 $('#btn-send').addEventListener('click', async () => {
   const t = target();
   if (!t.service) return toast('Create a Service first', true);
   $('#single-status').textContent = 'sending…';
   try {
     const r = await api('POST', '/api/request', t);
-    S.sentOnce = r.ok || S.sentOnce;
+    if (r.ok && r.pod) {
+      const seen = new Set(S.flags.answeredBy || []);
+      seen.add(r.pod);
+      flag('answeredBy', [...seen].slice(-20));
+      if (r.body?.message != null && t.path === '/') flag('lastMessage', r.body.message);
+    }
     $('#single-status').textContent = `${r.status || 'ERR'} · ${Math.round(r.ms)} ms${r.pod ? ' · answered by ' + short(r.pod, 'echo') : ''}`;
     $('#response').textContent = r.ok ? JSON.stringify(r.body, null, 2) : r.error || (typeof r.body === 'string' ? r.body : JSON.stringify(r.body, null, 2));
     activity(curlFor(t), r.ok ? `200 OK from ${r.pod}` : `${r.status} ${r.error || ''}`, r.ok);
-    if (t.path === '/crash') S.killedPod = true;
     refresh();
   } catch (e) {
     $('#single-status').textContent = e.message;
   }
 });
 
+$('#btn-hpa-preset').addEventListener('click', () => {
+  $('#path').value = '/work?ms=100';
+  $('#conc').value = 50; $('#conc-val').textContent = '50';
+  $('#rps').value = 8; $('#rps-val').textContent = '8 req/s';
+  $('#duration').value = 180;
+  $('#keepalive').checked = false;
+  toast('Load test set: /work?ms=100 at 8 req/s for 180 s. Press Start load.');
+});
 $('#btn-load').addEventListener('click', async () => {
   const t = target();
   if (!t.service) return toast('Create a Service first', true);
-  const opts = { ...t, concurrency: Number($('#conc').value), durationSec: Number($('#duration').value) || 60, rps: Number($('#rps').value), keepAlive: $('#keepalive').checked };
+  const opts = { ...t, concurrency: Number($('#conc').value), durationSec: Number($('#duration').value) || 30, rps: Number($('#rps').value), keepAlive: $('#keepalive').checked };
   await api('POST', '/api/load', opts);
   activity(`hey -c ${opts.concurrency} -z ${opts.durationSec}s ${opts.rps ? `-q ${opts.rps / opts.concurrency} ` : ''}${opts.keepAlive ? '' : '-disable-keepalive '}${curlFor(t).replace(/^curl |^kubectl get --raw /, '')}`, 'load started');
   refresh();
@@ -584,19 +965,18 @@ function renderLoad(l) {
   $('#btn-stop').disabled = !l?.running;
   $('#btn-load').textContent = l?.running ? 'Restart load' : 'Start load';
   if (!l) { $('#load-stats').innerHTML = ''; $('#dist').innerHTML = ''; drawLoadChart(null); return; }
-  $('#load-stats').innerHTML = [
-    [l.rps, 'req/s'], [l.p50 ?? '—', 'p50 ms'], [l.p95 ?? '—', 'p95 ms'], [l.errors, 'errors'],
-  ].map(([v, k]) => `<div class="stat"><b>${v}</b><span>${k}</span></div>`).join('') +
-    `<div class="muted small" style="grid-column:1/-1">${l.running ? '● running' : '■ finished'} · ${l.done} requests in ${l.elapsed.toFixed(0)} s · ${esc(l.opts.path)} ×${l.opts.concurrency}${l.opts.rps ? ` @ ${l.opts.rps} req/s` : ''}${l.lastError ? ` · last error: ${esc(l.lastError)}` : ''}</div>`;
+  $('#load-stats').innerHTML = [[l.rps, 'req/s'], [l.p50 ?? '—', 'p50 ms'], [l.p95 ?? '—', 'p95 ms'], [l.errors, 'errors']]
+    .map(([v, k]) => `<div class="stat"><b>${v}</b><span>${k}</span></div>`).join('') +
+    `<div class="muted small" style="grid-column:1/-1">${l.running ? '● running' : '■ finished'} · ${l.done} requests in ${l.elapsed.toFixed(0)} s · ${esc(l.opts.path)} ×${l.opts.concurrency}${l.opts.rps ? ` @ ${l.opts.rps} req/s` : ''}${l.opts.keepAlive ? ' · keep-alive' : ''}${l.lastError ? ` · last error: ${esc(l.lastError)}` : ''}</div>`;
   const entries = Object.entries(l.perPod).sort((a, b) => b[1] - a[1]);
   const max = Math.max(1, ...entries.map((e) => e[1]));
-  const podColor = (name) => S.state.pods.find((p) => p.name === name)?.color || '#64748b';
-  $('#dist').innerHTML = entries.slice(0, 14).map(([pod, n]) =>
-    `<div class="bar"><span class="lbl" title="${esc(pod)}">${esc(short(pod, 'echo'))}</span><span class="trk"><i style="width:${(n / max) * 100}%;background:${esc(podColor(pod))}"></i></span><span class="n">${n}</span></div>`).join('');
+  const color = (name) => S.state.pods.find((p) => p.name === name)?.color || '#64748b';
+  $('#dist').innerHTML = entries.slice(0, 12).map(([pod, n]) =>
+    `<div class="bar"><span class="lbl" title="${esc(pod)}">${esc(short(pod, 'echo'))}</span><span class="trk"><i style="width:${(n / max) * 100}%;background:${esc(color(pod))}"></i></span><span class="n">${n}</span></div>`).join('');
   drawLoadChart(l);
 }
 
-// ---------------- charts (tiny canvas helper) ----------------
+// ---- tiny canvas charts ----
 function setupCanvas(c) {
   const dpr = window.devicePixelRatio || 1;
   const w = c.clientWidth, h = c.clientHeight || Number(c.getAttribute('height'));
@@ -611,18 +991,13 @@ function series(g, pts, x, y, color, fill) {
   if (!pts.length) return;
   g.beginPath();
   pts.forEach((p, i) => (i ? g.lineTo(x(i), y(p)) : g.moveTo(x(i), y(p))));
-  g.strokeStyle = color;
-  g.lineWidth = 1.8;
-  g.stroke();
-  if (fill) {
-    g.lineTo(x(pts.length - 1), y(0));
-    g.lineTo(x(0), y(0));
-    g.fillStyle = fill;
-    g.fill();
-  }
+  g.strokeStyle = color; g.lineWidth = 1.8; g.stroke();
+  if (fill) { g.lineTo(x(pts.length - 1), y(0)); g.lineTo(x(0), y(0)); g.fillStyle = fill; g.fill(); }
 }
 function drawLoadChart(l) {
-  const { g, w, h } = setupCanvas($('#chart-load'));
+  const c = $('#chart-load');
+  if (!c.clientWidth) return;
+  const { g, w, h } = setupCanvas(c);
   const pad = { l: 30, r: 34, t: 14, b: 14 };
   const tl = l?.timeline || [];
   if (!tl.length) { g.fillStyle = '#8b97b3'; g.fillText('req/s and latency appear here during a load test', 10, h / 2); return; }
@@ -636,31 +1011,31 @@ function drawLoadChart(l) {
     g.fillStyle = '#2b4a9e'; g.fillRect(x, h - pad.b - hOk, Math.max(1, bw - 1), hOk);
     g.fillStyle = '#ef4444'; g.fillRect(x, h - pad.b - hOk - hErr, Math.max(1, bw - 1), hErr);
   });
-  const lat = tl.map((b) => b.avgMs ?? 0);
-  series(g, lat, (i) => pad.l + i * bw + bw / 2, (v) => h - pad.b - ((h - pad.t - pad.b) * v) / maxL, '#f59e0b');
+  series(g, tl.map((b) => b.avgMs ?? 0), (i) => pad.l + i * bw + bw / 2, (v) => h - pad.b - ((h - pad.t - pad.b) * v) / maxL, '#f59e0b');
   g.fillStyle = '#7d95e0'; g.fillText(`${maxR} req/s`, 2, pad.t);
   g.fillStyle = '#f59e0b'; g.fillText(`${maxL}ms`, w - pad.r + 2, pad.t);
   g.fillStyle = '#8b97b3'; g.fillText('bars: req/s   line: avg latency', pad.l, h - 2);
 }
 
-// ---------------- HPA ----------------
+// ======================================================================
+// Autoscaling
+// ======================================================================
 function renderHpa(s) {
   const hpa = s.hpas[0];
   const now = Date.now();
   if (hpa) {
-    S.hpaHistory.push({ t: now, replicas: hpa.current, desired: hpa.desired, cpu: hpa.cpuNow ?? null });
+    S.hpaHistory.push({ t: now, replicas: hpa.current, cpu: hpa.cpuNow ?? null });
     S.hpaHistory = S.hpaHistory.filter((p) => p.t > now - 6 * 60 * 1000);
   }
   if (!hpa) {
     $('#hpa-name').textContent = '';
-    $('#hpa-body').innerHTML = `No HorizontalPodAutoscaler in <code>${esc(S.ns)}</code> yet. Apply <code>05-hpa.yaml</code>.`;
+    $('#hpa-body').innerHTML = `No HorizontalPodAutoscaler yet. Apply <code>05-hpa.yaml</code>.`;
     $('#chart-hpa').style.display = 'none';
     return;
   }
   $('#chart-hpa').style.display = '';
   $('#hpa-name').textContent = `HPA/${hpa.name} → ${hpa.target}`;
   const cpu = hpa.cpuNow;
-  const pct = cpu == null ? 0 : Math.min(100, cpu / 2);
   const reason = (hpa.conditions || []).find((c) => c.type === 'ScalingActive' && c.status === 'False');
   $('#hpa-body').innerHTML = `
     <div class="hpa-grid">
@@ -669,13 +1044,15 @@ function renderHpa(s) {
       <div class="stat"><b>${hpa.min}–${hpa.max}</b><span>min–max</span></div>
     </div>
     <div class="small muted" style="margin-top:8px">avg CPU: <b style="color:var(--text)">${cpu == null ? '…waiting for metrics' : cpu + '%'}</b> of request · target ${hpa.cpuTarget}%</div>
-    <div class="gauge"><i style="width:${pct}%;background:${cpu > hpa.cpuTarget ? 'var(--warn)' : 'var(--ok)'}"></i><b style="left:${hpa.cpuTarget / 2}%"></b></div>
-    <div class="small muted">desired = ceil(current × cpu / target) = ceil(${hpa.current} × ${cpu ?? '?'} / ${hpa.cpuTarget}) ${cpu != null ? '= ' + Math.ceil((hpa.current * cpu) / hpa.cpuTarget) : ''}</div>
+    <div class="gauge"><i style="width:${cpu == null ? 0 : Math.min(100, cpu / 2)}%;background:${cpu > hpa.cpuTarget ? 'var(--warn)' : 'var(--ok)'}"></i><b style="left:${hpa.cpuTarget / 2}%"></b></div>
+    <div class="small muted">desired = ceil(current × cpu / target) = ceil(${hpa.current} × ${cpu ?? '?'} / ${hpa.cpuTarget})${cpu != null ? ' = ' + Math.ceil((hpa.current * cpu) / hpa.cpuTarget) : ''}</div>
     ${reason ? `<div class="banner">${esc(reason.reason)}: ${esc(reason.message)}</div>` : ''}`;
   drawHpaChart(hpa);
 }
 function drawHpaChart(hpa) {
-  const { g, w, h } = setupCanvas($('#chart-hpa'));
+  const c = $('#chart-hpa');
+  if (!c.clientWidth) return;
+  const { g, w, h } = setupCanvas(c);
   const hist = S.hpaHistory;
   const pad = { l: 26, r: 34, t: 14, b: 14 };
   if (hist.length < 2) return;
@@ -684,7 +1061,6 @@ function drawHpaChart(hpa) {
   const maxP = Math.max(hpa.max, 1), maxC = Math.max(100, ...hist.map((p) => p.cpu || 0));
   const yP = (v) => h - pad.b - ((h - pad.t - pad.b) * v) / maxP;
   const yC = (v) => h - pad.b - ((h - pad.t - pad.b) * v) / maxC;
-  // target line
   g.strokeStyle = '#ffffff33'; g.setLineDash([4, 4]); g.beginPath(); g.moveTo(pad.l, yC(hpa.cpuTarget)); g.lineTo(w - pad.r, yC(hpa.cpuTarget)); g.stroke(); g.setLineDash([]);
   series(g, hist.map((p) => p.cpu ?? 0), x, yC, '#f59e0b', '#f59e0b22');
   series(g, hist.map((p) => p.replicas), x, yP, '#22c55e');
@@ -693,7 +1069,9 @@ function drawHpaChart(hpa) {
   g.fillStyle = '#8b97b3'; g.fillText('green: pods   orange: avg CPU %   dashed: target', pad.l, h - 2);
 }
 
-// ---------------- events ----------------
+// ======================================================================
+// Events
+// ======================================================================
 function ago(t) {
   const s = Math.max(0, Math.round((Date.now() - new Date(t)) / 1000));
   return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m` : `${Math.floor(s / 3600)}h`;
@@ -703,16 +1081,61 @@ function renderEvents(s) {
     `<div class="ev ${e.type === 'Warning' ? 'warning' : ''}"><span class="when">${ago(e.time)}</span><div><span class="r">${esc(e.reason)}</span> <span class="o">${esc(e.object)}</span>${e.count > 1 ? ` <span class="muted">×${e.count}</span>` : ''}<div class="m">${esc(e.message)}</div></div></div>`).join('') || '<span class="muted small">No events.</span>';
 }
 
-// ---------------- boot ----------------
+// ======================================================================
+// Reset: delete the namespace and start the lab again
+// ======================================================================
+let resetArmedAt = 0, resetTimer;
+const RESET_LABEL = '⟲ Reset lab';
+$('#btn-reset').addEventListener('click', async () => {
+  const btn = $('#btn-reset');
+  if (Date.now() - resetArmedAt > 4000) {
+    resetArmedAt = Date.now();
+    btn.textContent = `Click again to delete “${S.ns}”`;
+    clearTimeout(resetTimer);
+    resetTimer = setTimeout(() => (btn.textContent = RESET_LABEL), 4000);
+    return;
+  }
+  resetArmedAt = 0;
+  clearTimeout(resetTimer);
+  btn.textContent = RESET_LABEL;
+  try {
+    const r = await api('POST', '/api/reset', { ns: S.ns });
+    $('#activity').innerHTML = '';
+    activity(`kubectl delete namespace ${S.ns}`, r.deleted ? `namespace "${S.ns}" deleted` : `namespace "${S.ns}" did not exist`);
+    // a status poll already in flight still describes the old namespace: don't let it re-tick steps
+    Object.assign(S, { buf: {}, applied: {}, flags: {}, maxStep: 0, hpaHistory: [], drawerPod: null, ignoreTicksUntil: Date.now() + 4000 });
+    ['buf', 'applied', 'flags', 'seenFeatures'].forEach((k) => store.set(k, k === 'seenFeatures' ? [] : {}));
+    seenFeatures.clear();
+    store.set('maxStep', 0);
+    $('#drawer').hidden = true;
+    $('#response').textContent = '—';
+    $('#single-status').textContent = '';
+    S.file = null;
+    goStep(0);
+    toast(r.deleted ? `Deleting namespace ${S.ns} and everything in it…` : 'Lab restarted');
+    refresh();
+  } catch (e) {
+    toast(e.message, true);
+  }
+});
+
+// ======================================================================
+// Boot
+// ======================================================================
 (async function boot() {
   try {
-    S.info = await api('GET', '/api/info');
-    await loadTemplates();
-    const st = STEPS[S.stepIdx];
-    loadTemplate(st?.tpl || '00-namespace.yaml');
+    const list = await api('GET', '/api/templates');
+    list.forEach((t) => (S.templates[t.name] = t.yaml));
+    $('#file-select').innerHTML = list.map((t) => `<option>${esc(t.name)}</option>`).join('');
   } catch (e) {
     toast(`Cannot reach the playground server: ${e.message}`, true);
   }
+  S.file = null;
+  const st = STEPS[S.step] || STEPS[0];
+  openFile(st.file || store.get('file', '00-namespace.yaml'));
+  renderStepCard(true);
+  renderStepper();
+  applyGates();
   await refresh();
   setInterval(refresh, 1000);
 })();
