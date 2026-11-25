@@ -332,3 +332,28 @@ input[type=range] { width: 100%; accent-color: var(--accent); }
 .unsched .pods { display: flex; flex-wrap: wrap; gap: 6px; }
 .unsched .pod { min-width: 150px; }
 .kv dd.why { color: var(--warn); }
+
+/* --- the final challenge --- */
+.challenge-card { border-color: #5b3fa0; }
+.ch-rules { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.ch-rules .chip { font-size: 11.5px; }
+.ch-est { flex-basis: 100%; font-size: 12.5px; color: #cfd7e8; margin-top: 4px; }
+.ok-t { color: #7ef0a8; }
+.bad-t { color: #fca5a5; }
+.ch-progress { height: 6px; background: var(--panel-2); border-radius: 3px; overflow: hidden; margin: 8px 0; }
+.ch-progress > i { display: block; height: 100%; background: #8b5cf6; transition: width 1s linear; }
+.ch-nums { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px 10px; margin-bottom: 8px; }
+.ch-nums div { display: flex; flex-direction: column; font-size: 11px; color: var(--muted); }
+.ch-nums b { font-size: 14px; color: var(--text); font-family: var(--mono); font-weight: 600; }
+.ch-verdict { display: grid; grid-template-columns: auto 1fr; gap: 12px; align-items: center; margin: 10px 0; padding: 10px; border-radius: 8px; background: var(--panel-2); }
+.ch-verdict .v { font-weight: 800; letter-spacing: .06em; padding: 8px 12px; border-radius: 8px; text-align: center; min-width: 96px; }
+.ch-verdict.pass .v { background: #123d26; color: #7ef0a8; border: 1px solid #1f7a45; }
+.ch-verdict.fail .v { background: #3a1620; color: #fca5a5; border: 1px solid #7a2333; }
+.ch-verdict.invalid .v { background: #3a2a10; color: #fcd34d; border: 1px solid #7a5a23; }
+.ch-verdict .d { font-size: 13px; line-height: 1.5; }
+.ch-table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 6px; }
+.ch-table th { text-align: left; color: var(--muted); font-weight: 500; padding: 4px 6px; border-bottom: 1px solid var(--line); }
+.ch-table td { padding: 4px 6px; border-bottom: 1px solid #1b2540; font-family: var(--mono); }
+.ch-table tr.best td { background: #8b5cf61a; }
+.v-pass { color: #7ef0a8; } .v-fail { color: #fca5a5; } .v-invalid { color: #fcd34d; }
+@media (max-width: 700px) { .ch-nums { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

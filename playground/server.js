@@ -34,6 +34,11 @@ function recordHit(r) {
 }
 
 let job = null;
+const stageRps = (stages, t) => {
+  const s = stages.find((x) => t >= x.from && t < x.to) || stages[stages.length - 1];
+  const f = Math.min(1, Math.max(0, (t - s.from) / (s.to - s.from)));
+  return s.rps0 + (s.rps1 - s.rps0) * f;
+};
 function startLoad(opts) {
   if (job?.running) job.running = false;
   const j = {
@@ -60,20 +65,27 @@ function startLoad(opts) {
     return j.timeline[sec];
   };
   // Optional fixed arrival rate ("open loop"): requests are spaced 1000/rps ms apart,
-  // and `concurrency` only caps how many may be in flight at once.
+  // and `concurrency` only caps how many may be in flight at once. `stages` makes the
+  // rate change over time (the challenge's load shape).
+  const rpsNow = () => (opts.stages ? stageRps(opts.stages, (Date.now() - j.started) / 1000) : opts.rps);
   let nextAt = Date.now();
   const worker = async (w) => {
     while (j.running && j.sent < total && Date.now() < until) {
-      if (opts.rps > 0) {
-        const at = nextAt;
-        nextAt = Math.max(nextAt + 1000 / opts.rps, Date.now() - 1000);
-        if (at > Date.now()) await new Promise((r) => setTimeout(r, at - Date.now()));
+      let due = Date.now();
+      const rps = rpsNow();
+      if (rps > 0) {
+        due = nextAt;
+        nextAt = Math.max(nextAt + 1000 / rps, Date.now() - 1000);
+        if (due > Date.now()) await new Promise((r) => setTimeout(r, due - Date.now()));
         if (!j.running || Date.now() >= until) break;
       }
       j.sent++;
       const id = ++seq;
-      j.inflight.set(id, Date.now());
+      j.inflight.set(id, opts.fromSchedule ? due : Date.now());
       const r = await backend.callService({ ...opts, worker: `${j.id}-${w}` });
+      // measured from when the request was due, not when it went out: if the generator
+      // itself falls behind, that delay is the service's fault and must count
+      if (opts.fromSchedule) r.ms = Math.max(r.ms, Date.now() - due);
       j.inflight.delete(id);
       j.done++;
       recordHit(r);
@@ -113,6 +125,9 @@ function jobView(j) {
     timeline: j.timeline.slice(-120).map((b) => ({ t: b.t, ok: b.ok, err: b.err, avgMs: b.ok ? Math.round(b.sumMs / b.ok) : null })),
   };
 }
+
+// ---------------- the final challenge ----------------
+const challenge = new (require('./challenge').Challenge)({ backend, startLoad, currentJob: () => job, stageRps });
 
 // ---------------- SLO ----------------
 // The SLO lives in the cluster as a ConfigMap (manifests/07-slo.yaml).
@@ -271,7 +286,7 @@ const routes = {
   'GET /api/state': async (req, url) => {
     const st = await backend.state(url.searchParams.get('ns') || 'workshop');
     const cfg = sloConfig(st.configmaps);
-    return { ...st, load: jobView(job), hits: hitsView(), slo: cfg ? evaluateSlo(cfg, job) : null };
+    return { ...st, load: jobView(job), hits: hitsView(), slo: cfg ? evaluateSlo(cfg, job) : null, challenge: challenge.view() };
   },
   'GET /api/templates': async () => templates(),
   'POST /api/apply': async (req, url, body) => backend.apply(parseDocs(body.yaml), body.ns || 'workshop'),
@@ -306,12 +321,15 @@ const routes = {
       e.status = 400;
       throw e;
     }
+    challenge.reset(ns);
     if (job) job.running = false;
     job = null;
     recentHits.length = 0;
     return { ns, ...(await backend.reset(ns)) };
   },
   'POST /api/load': async (req, url, b) => jobView(startLoad(b)),
+  'POST /api/challenge/start': async (req, url, b) => challenge.start(b.ns || 'workshop'),
+  'POST /api/challenge/stop': async () => challenge.stop(),
   'POST /api/load/stop': async () => {
     if (job) job.running = false;
     return jobView(job);

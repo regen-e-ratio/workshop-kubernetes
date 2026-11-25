@@ -166,6 +166,21 @@
         <div class="slo-runs" id="slo-runs"></div>
       </div>
 
+      <div class="card gated challenge-card" data-feature="challenge" hidden>
+        <div class="card-h"><h2>Challenge</h2><span class="muted small" id="ch-sub"></span></div>
+        <div class="ch-rules" id="ch-rules"></div>
+        <canvas class="chart" id="chart-ch" height="140"></canvas>
+        <div id="ch-live"></div>
+        <div class="row gap">
+          <button class="btn primary" id="btn-ch-start">Run the challenge (4 min)</button>
+          <button class="btn ghost" id="btn-ch-stop" hidden>Stop</button>
+          <span class="grow"></span>
+          <button class="btn ghost" id="btn-ch-copy" hidden title="Copy your cheapest passing run as one line of text">Copy my best result</button>
+        </div>
+        <div id="ch-result"></div>
+        <table class="ch-table" id="ch-table"></table>
+      </div>
+
       <div class="card gated" data-feature="hpa" hidden>
         <div class="card-h"><h2>Autoscaling</h2><span class="muted small" id="hpa-name"></span></div>
         <div id="hpa-body" class="muted small"></div>

@@ -2,7 +2,7 @@
 
 Open the playground at **http://localhost:30000**. The steps run across the top of the page; each one has a
 short explanation, tasks that tick themselves off when the cluster reaches the right state, and a YAML file
-with numbered notes on the lines that matter. This handout has the same 21 steps, plus the `kubectl` commands
+with numbered notes on the lines that matter. This handout has the same 22 steps, plus the `kubectl` commands
 for each, so you can do everything in a terminal too. Run them from the repo folder; setup points kubectl at
 the lab cluster (if not: `kubectl config use-context kind-workshop`).
 
@@ -280,6 +280,35 @@ kubectl -n workshop exec curl -- curl -s -m 3 http://echo      # now blocked (ti
 ```
 Once a policy selects a pod, any traffic it doesn't allow is denied. The playground's own namespace is allowed,
 so the UI keeps working.
+
+---
+
+## Challenge
+
+### 22 · The cheapest setup that meets the SLO
+Everyone gets the same 4-minute load against echo: `/work?ms=50`, 30 s at 4 req/s, a 2-minute ramp to 30 req/s,
+50 s at the peak, then 40 s at 4. Meet the SLO for the least money.
+
+* **Pass**: over the whole run, p95 ≤ 500 ms and ≤ 1% errors (the same promise as step 17).
+* **Cost**: you pay for what you *reserve*: each pod behind Service echo, for every second it is on a node, at
+  max(request, limit). $0.04 per vCPU-hour, $0.005 per GiB-hour. No limit = billed like a whole node.
+* **Rules**: at most 2 vCPU reserved at any moment; don't change the setup during the run (the HPA may scale).
+
+Knobs: `replicas` and `resources` in `02-deployment.yaml`, and the HPA in `05-hpa.yaml` (min, max, target,
+`behavior`), or no HPA. Apply, wait for ready pods, press **Run the challenge**, then try to beat yourself.
+**Copy my best result** gives you one line to share with the room.
+```bash
+kubectl -n workshop get hpa,pods -w
+kubectl -n workshop top pods
+```
+Things to think about:
+* A pod works on one request at a time and each needs 50 ms of CPU. What does a 250m limit do to one request's
+  latency? Is a 2000m limit any faster than 1000m?
+* The HPA needs 30–60 s to react. How much spare capacity do you need when the ramp starts? Requests already
+  queued on a busy pod stay there, even after new pods arrive.
+* Fixed replicas are paid for during the quiet minutes too. Is an HPA always cheaper?
+* What happens to the HPA's decisions if you halve `requests.cpu` but keep the limit?
+* Two fixed pods at 1000m pass at about $59/month. Can you pass for under $50?
 
 ---
 

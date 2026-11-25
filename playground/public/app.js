@@ -375,6 +375,26 @@ const STEPS = [
     ],
     watch: 'Needs a network plugin that enforces policies (kind does).',
   },
+  {
+    chapter: 'Challenge', title: 'The cheapest setup that meets the SLO', file: '02-deployment.yaml', unlock: ['challenge', 'resources', 'hpa', 'slo'],
+    intro: `<p>Final challenge. Everyone in the room gets the same 4-minute load: requests to <code>/work?ms=50</code>, quiet at first, ramping up to a peak of 30 per second, then quiet again. Your job: <b>meet the SLO for the least money</b>.</p>
+      <ul><li><b>Pass</b>: over the whole run, p95 latency ≤ 500 ms and at most 1% errors: the same promise as your SLO from step 17.</li>
+      <li><b>Cost</b>: you pay for what you <i>reserve</i>, not what you use. Every pod behind Service echo is billed for each second it sits on a node, at max(request, limit): $0.04 per vCPU-hour, $0.005 per GiB-hour. A container without a limit is billed like a whole node.</li>
+      <li><b>Cap</b>: at most 2 vCPU reserved at any moment, and no changes during the run (the HPA may scale, you may not).</li></ul>
+      <p>Your knobs: <code>replicas</code> and the <code>resources</code> block here, and the HPA in <code>05-hpa.yaml</code> (min, max, target, scaling behaviour), or no HPA at all. Apply, wait until the pods are ready, press <b>Run the challenge</b>. Then try to beat yourself. The cheapest passing run in the room wins.</p>`,
+    tasks: [
+      { t: 'Finish a challenge run', ok: () => !!S.flags.chRan },
+      { t: 'Pass the SLO', ok: () => !!S.flags.chPass },
+      { t: 'Pass for under $50/month: fixed replicas can’t, a well-tuned HPA can', ok: () => !!S.flags.chCheap },
+    ],
+    notes: [
+      { re: /^\s+replicas:/, t: '<b>replicas</b>: fixed capacity, billed all 4 minutes. Ignored while an HPA manages echo.' },
+      { re: /^\s+requests:/, t: '<b>requests</b>: the HPA’s percentages are of <code>requests.cpu</code>. A smaller request makes the same load look busier.' },
+      { re: /^\s+limits:/, t: '<b>limits.cpu</b>: how fast one pod works. Each request is 50 ms of CPU; one pod handles one request at a time, so more than 1 CPU is wasted. You pay for the larger of request and limit.' },
+      { re: /^\s+memory: 128Mi/, t: '<b>limits.memory</b>: cheap, but too low and the pod is OOMKilled, and errors fail the SLO.' },
+    ],
+    watch: 'The Challenge panel bills you live: reserved vCPU against the cap, the cost so far, and the latency so far. Each finished run is added to your attempts, with the setup you used.',
+  },
 ];
 
 // Panels unlocked by every step up to the furthest one reached.
@@ -814,6 +834,7 @@ function render() {
   if (has('load')) renderLoad(l);
   if (has('slo')) renderSlo(s);
   if (has('hpa')) renderHpa(s);
+  if (has('challenge')) renderChallenge(s);
   if (has('events')) renderEvents(s);
   renderStepCard();
   renderStepper();
@@ -1410,6 +1431,138 @@ function drawHpaChart(hpa) {
 }
 
 // ======================================================================
+// Challenge
+// ======================================================================
+const money = (x, d = 2) => `$${Number(x || 0).toFixed(d)}`;
+const vcpu = (m) => `${+(m / 1000).toFixed(2)} vCPU`;
+function cfgText(c) {
+  if (!c) return '';
+  const r = c.res || {};
+  const scale = c.hpa ? `HPA ${c.hpa.min}–${c.hpa.max} @ ${c.hpa.cpuTarget ?? '?'}%` : `${c.replicas} replica${c.replicas === 1 ? '' : 's'}`;
+  return `${scale} · cpu ${r.cpuReqM ?? '?'}m/${r.cpuLimM || '∞'}m · mem ${Math.round(r.memReqMi || 0)}Mi/${r.memLimMi ? Math.round(r.memLimMi) + 'Mi' : '∞'}`;
+}
+// what your pods would cost right now, before you run anything
+function challengeEstimate(s, spec) {
+  const sv = s.services.find((x) => x.name === spec.service);
+  if (!sv) return null;
+  const pods = s.pods.filter((p) => p.node && Object.entries(sv.selector).every(([k, v]) => p.labels[k] === v) && Object.keys(sv.selector).length);
+  const cpuM = pods.reduce((a, p) => a + Math.max(p.cpuReqM || 0, p.cpuLimM || spec.noLimit.cpuM), 0);
+  const memMi = pods.reduce((a, p) => a + Math.max(p.memReqMi || 0, p.memLimMi || spec.noLimit.memMi), 0);
+  const hour = (cpuM / 1000) * spec.price.vcpuHour + (memMi / 1024) * spec.price.gibHour;
+  return { pods: pods.length, cpuM, monthly: hour * spec.hoursPerMonth };
+}
+function renderChallenge(s) {
+  const c = s.challenge;
+  if (!c) return;
+  const sp = c.spec, run = c.run;
+  // remember results in the browser too, so a page reload or server restart keeps them
+  const mine = store.get('chResults', []);
+  for (const r of c.results) {
+    if (r.ns !== S.ns || mine.some((m) => m.id === r.id)) continue;
+    mine.unshift(r);
+    flag('chRan');
+    if (r.verdict === 'pass') flag('chPass');
+    if (r.verdict === 'pass' && r.monthly < 50) flag('chCheap');
+  }
+  store.set('chResults', mine.slice(0, 30));
+
+  const est = challengeEstimate(s, sp);
+  $('#ch-sub').textContent = s.cluster.mock ? 'simulator: results not comparable with a real cluster' : '';
+  $('#ch-rules').innerHTML = `
+    <span class="chip">load: ${esc(sp.path)} · 4 → 30 → 4 req/s · ${sp.durationSec / 60} min</span>
+    <span class="chip">SLO: p${sp.slo.percentile} ≤ ${sp.slo.thresholdMs} ms · errors ≤ ${sp.slo.maxErrorPct}%</span>
+    <span class="chip">price: ${money(sp.price.vcpuHour)}/vCPU·h · ${money(sp.price.gibHour, 3)}/GiB·h · max(request, limit)</span>
+    <span class="chip">cap: ${vcpu(sp.capCpuM)} reserved</span>
+    ${est && !run?.running ? `<div class="ch-est">Right now: <b>${est.pods}</b> pod${est.pods === 1 ? '' : 's'}, <b>${vcpu(est.cpuM)}</b> reserved → <b>${money(est.monthly)}/month</b> if it stayed like this.${est.cpuM > sp.capCpuM ? ' <span class="bad-t">Over the cap!</span>' : ''}</div>` : ''}`;
+
+  const running = !!run?.running;
+  $('#btn-ch-start').hidden = running;
+  $('#btn-ch-stop').hidden = !running;
+  $('#btn-ch-start').disabled = !est;
+  if (run) {
+    const pOk = run.p95 != null && run.p95 <= sp.slo.thresholdMs;
+    const eOk = run.done ? (run.errors / run.done) * 100 <= sp.slo.maxErrorPct : true;
+    $('#ch-live').innerHTML = `
+      <div class="ch-progress"><i style="width:${(run.elapsed / sp.durationSec) * 100}%"></i></div>
+      <div class="ch-nums">
+        <div><span>time</span><b>${run.elapsed}s / ${sp.durationSec}s</b></div>
+        <div><span>load now</span><b>${running ? run.targetRps + ' req/s' : 'done'}</b></div>
+        <div><span>p${sp.slo.percentile} so far</span><b class="${run.p95 == null ? '' : pOk ? 'ok-t' : 'bad-t'}">${run.p95 ?? '—'} ms</b></div>
+        <div><span>errors</span><b class="${eOk ? '' : 'bad-t'}">${run.errors} / ${run.done}</b></div>
+        <div><span>pods · reserved</span><b class="${run.capExceeded ? 'bad-t' : ''}">${run.pods} · ${vcpu(run.cpuM)}</b></div>
+        <div><span>cost so far</span><b>${money(run.cost, 4)}</b></div>
+        <div><span>per month, average</span><b>${money(run.monthlyAvg)}</b></div>
+        <div><span>per month, right now</span><b>${money(run.monthlyNow)}</b></div>
+      </div>
+      ${run.edited ? '<div class="banner">The setup changed during the run: this run will not count.</div>' : ''}`;
+  } else $('#ch-live').innerHTML = '';
+
+  const r = run?.result;
+  $('#ch-result').innerHTML = r ? `
+    <div class="ch-verdict ${r.verdict}">
+      <div class="v">${{ pass: 'PASS', fail: 'FAIL', invalid: "DOESN'T COUNT" }[r.verdict]}</div>
+      <div class="d"><b>${money(r.monthly)}/month</b> · p${sp.slo.percentile} ${r.p95 ?? '—'} ms · ${r.errorPct}% errors · ${r.avgPods} pods on average, peak ${vcpu(r.peakCpuM)}
+        <div class="muted small">${esc(cfgText(r.config))}${r.reasons.length ? ' · ' + esc(r.reasons.join('; ')) : ''}</div></div>
+    </div>` : '';
+
+  const rows = mine;
+  $('#btn-ch-copy').hidden = !rows.some((x) => x.verdict === 'pass');
+  const best = rows.filter((x) => x.verdict === 'pass').sort((a, b) => a.monthly - b.monthly)[0];
+  $('#ch-table').innerHTML = rows.length ? `<thead><tr><th>run</th><th>result</th><th>$/month</th><th>p${sp.slo.percentile}</th><th>errors</th><th>setup</th></tr></thead><tbody>${rows.map((x, i) => `
+    <tr class="${x === best ? 'best' : ''}"><td>${rows.length - i}</td><td class="v-${x.verdict}">${x.verdict}${x === best ? ' ★' : ''}</td><td>${money(x.monthly)}</td><td>${x.p95 ?? '—'} ms</td><td>${x.errorPct}%</td><td>${esc(cfgText(x.config))}</td></tr>`).join('')}</tbody>` : '';
+  drawChallengeChart(sp, run);
+}
+function drawChallengeChart(sp, run) {
+  const c = $('#chart-ch');
+  if (!c.clientWidth) return;
+  const { g, w, h } = setupCanvas(c);
+  const pad = { l: 34, r: 40, t: 12, b: 16 };
+  const X = (t) => pad.l + ((w - pad.l - pad.r) * t) / sp.durationSec;
+  const maxC = 2500, maxR = 35;
+  const YC = (m) => h - pad.b - ((h - pad.t - pad.b) * m) / maxC;
+  const YR = (r) => h - pad.b - ((h - pad.t - pad.b) * r) / maxR;
+  // the load shape, always visible
+  g.beginPath();
+  for (let t = 0; t <= sp.durationSec; t += 2) {
+    const st = sp.stages.find((x) => t >= x.from && t < x.to) || sp.stages[sp.stages.length - 1];
+    const r = st.rps0 + (st.rps1 - st.rps0) * Math.min(1, (t - st.from) / (st.to - st.from));
+    t ? g.lineTo(X(t), YR(r)) : g.moveTo(X(t), YR(r));
+  }
+  g.setLineDash([4, 4]); g.strokeStyle = '#8b97b3'; g.lineWidth = 1.4; g.stroke();
+  // the cap
+  g.beginPath(); g.moveTo(X(0), YC(sp.capCpuM)); g.lineTo(X(sp.durationSec), YC(sp.capCpuM));
+  g.strokeStyle = '#ef4444'; g.stroke(); g.setLineDash([]);
+  // reserved vCPU (what you pay for)
+  const pts = run?.samples || [];
+  if (pts.length) {
+    g.beginPath();
+    pts.forEach((p, i) => (i ? g.lineTo(X(p.t), YC(p.cpuM)) : g.moveTo(X(p.t), YC(p.cpuM))));
+    g.strokeStyle = '#22c55e'; g.lineWidth = 2; g.stroke();
+    g.lineTo(X(pts[pts.length - 1].t), YC(0)); g.lineTo(X(pts[0].t), YC(0));
+    g.fillStyle = '#22c55e22'; g.fill();
+  }
+  g.fillStyle = '#22c55e'; g.fillText('2.5 vCPU', 2, pad.t);
+  g.fillStyle = '#ef4444'; g.fillText('cap', 2, YC(sp.capCpuM) + 3);
+  g.fillStyle = '#8b97b3'; g.fillText(`${maxR} req/s`, w - pad.r + 3, pad.t);
+  g.fillText('green: reserved vCPU (billed)   dashed: load (req/s)', pad.l, h - 3);
+}
+$('#btn-ch-start').addEventListener('click', async () => {
+  try {
+    await api('POST', '/api/challenge/start', { ns: S.ns });
+    activity('▶ challenge run started', '4 minutes. Don’t change the setup until it ends.');
+    refresh();
+  } catch (e) { toast(e.message, true); }
+});
+$('#btn-ch-stop').addEventListener('click', async () => { await api('POST', '/api/challenge/stop'); refresh(); });
+$('#btn-ch-copy').addEventListener('click', async () => {
+  const best = store.get('chResults', []).filter((x) => x.verdict === 'pass').sort((a, b) => a.monthly - b.monthly)[0];
+  if (!best) return;
+  const text = `K8s challenge: PASS at ${money(best.monthly)}/month · p95 ${best.p95} ms · ${best.errorPct}% errors · ${cfgText(best.config)}${best.mock ? ' · (simulator)' : ''}`;
+  try { await navigator.clipboard.writeText(text); toast('Copied. Paste it wherever the room is collecting results.'); }
+  catch { toast(text); }
+});
+
+// ======================================================================
 // Events
 // ======================================================================
 function ago(t) {
@@ -1444,6 +1597,7 @@ $('#btn-reset').addEventListener('click', async () => {
     activity(`kubectl delete namespace ${S.ns}`, r.deleted ? `namespace "${S.ns}" deleted` : `namespace "${S.ns}" did not exist`);
     // a status poll already in flight still describes the old namespace: don't let it re-tick steps
     Object.assign(S, { buf: {}, applied: {}, flags: {}, runs: [], maxStep: 0, hpaHistory: [], drawerPod: null, ignoreTicksUntil: Date.now() + 4000, watchPrev: null });
+    store.set('chResults', []);
     ['buf', 'applied', 'flags', 'seenFeatures', 'runs'].forEach((k) => store.set(k, ['seenFeatures', 'runs'].includes(k) ? [] : {}));
     seenFeatures.clear();
     store.set('maxStep', 0);
