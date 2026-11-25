@@ -28,6 +28,8 @@ if (MOCK) {
 const recentHits = []; // {t, pod, ok}
 function recordHit(r) {
   recentHits.push({ t: Date.now(), pod: r.pod, ok: r.ok });
+  // echo -> quotes: light up the quotes pod that echo called, too
+  if (r.upstream) recentHits.push({ t: Date.now(), pod: r.upstream, ok: r.ok });
   while (recentHits.length && recentHits[0].t < Date.now() - 4000) recentHits.shift();
 }
 

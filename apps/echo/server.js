@@ -6,6 +6,13 @@
 //   GET /healthz     -> liveness probe
 //   GET /readyz      -> readiness probe (can be toggled off with POST /toggle-ready)
 //   POST /crash      -> process exits; watch Kubernetes restart the container
+//   GET /alloc?mb=50 -> holds ~50 MB of memory for 15 s (go past the memory limit: OOMKilled)
+//
+// Two roles, chosen with the MODE environment variable:
+//   MODE unset   -> "echo" (service A). If QUOTES_URL is set, GET / also calls the quotes
+//                   service, sending QUOTES_USERNAME / QUOTES_PASSWORD, and includes its answer.
+//   MODE=quotes  -> "quotes" (service B). GET / returns a quote, but only to callers that send
+//                   the username and password in QUOTES_USERNAME / QUOTES_PASSWORD.
 const http = require('http');
 const os = require('os');
 
@@ -18,6 +25,20 @@ const info = {
   color: process.env.COLOR || '#4f7cff',
   message: process.env.MESSAGE || 'Hello from Kubernetes!',
 };
+const MODE = process.env.MODE || 'echo';
+const QUOTES = { url: process.env.QUOTES_URL, username: process.env.QUOTES_USERNAME, password: process.env.QUOTES_PASSWORD };
+const QUOTE_LIST = [
+  'Cattle, not pets.',
+  'Declare what you want; let the controllers make it so.',
+  'Everything fails, all the time. Plan for it.',
+  'A pod is mortal. A Deployment is not.',
+  'Labels are cheap. Use them.',
+  'If it is not in git, it does not exist.',
+  'Latency is part of correctness.',
+  'Readiness decides traffic; liveness decides restarts.',
+  'Requests are for the scheduler; limits are for the kernel.',
+  'There is no cloud, just other people’s computers.',
+];
 const started = Date.now();
 let served = 0;
 let ready = true;
@@ -56,6 +77,48 @@ function burn(ms) {
 }
 const queued = () => pending.size;
 
+// Memory: hold `mb` megabytes for a while. Pages are written, not just reserved, so they
+// really count against the container's memory limit. Past the limit the kernel kills the
+// process (OOMKilled) and the kubelet restarts the container.
+const hoard = new Set();
+function alloc(mb, holdSec) {
+  const chunks = [];
+  for (let i = 0; i < mb; i++) chunks.push(Buffer.allocUnsafe(1024 * 1024).fill(i % 251 + 1));
+  hoard.add(chunks);
+  setTimeout(() => hoard.delete(chunks), holdSec * 1000);
+}
+const rssMb = () => Math.round(process.memoryUsage.rss() / 1048576);
+
+// Service A -> service B. A fresh connection per call, so kube-proxy spreads the calls
+// over all quotes pods (with keep-alive each echo pod would stick to one of them).
+function callQuotes() {
+  return new Promise((resolve) => {
+    const auth = 'Basic ' + Buffer.from(`${QUOTES.username || ''}:${QUOTES.password || ''}`).toString('base64');
+    const req = http.get(QUOTES.url, { agent: false, timeout: 3000, headers: { authorization: auth } }, (r) => {
+      let text = '';
+      r.on('data', (c) => (text += c));
+      r.on('end', () => {
+        let body;
+        try { body = JSON.parse(text); } catch { body = { error: text }; }
+        resolve({ status: r.statusCode, body });
+      });
+    });
+    req.on('timeout', () => req.destroy(new Error('timed out after 3 s')));
+    req.on('error', (e) => resolve({ status: 0, error: e.code === 'ENOTFOUND' ? `no such host (${e.hostname}): is there a Service with that name?` : e.message }));
+  });
+}
+function checkAuth(req) {
+  const [scheme, b64] = (req.headers.authorization || '').split(' ');
+  if (scheme !== 'Basic' || !b64) return 'no username or password sent';
+  const raw = Buffer.from(b64, 'base64').toString();
+  const i = raw.indexOf(':');
+  const user = raw.slice(0, i), pass = raw.slice(i + 1);
+  if (!QUOTES.username || !QUOTES.password) return 'quotes has no credentials configured';
+  if (user !== QUOTES.username) return `unknown user "${user}"`;
+  if (pass !== QUOTES.password) return `wrong password for user "${user}"`;
+  return null;
+}
+
 function send(res, code, body) {
   const json = JSON.stringify(body);
   res.writeHead(code, {
@@ -79,6 +142,12 @@ const server = http.createServer((req, res) => {
     case '/crash':
       send(res, 200, { ...info, crashing: true });
       return setTimeout(() => process.exit(1), 100);
+    case '/alloc': {
+      const mb = Math.max(1, Math.min(Number(url.searchParams.get('mb') || 50), 2048));
+      const hold = Math.max(1, Math.min(Number(url.searchParams.get('hold') || 15), 120));
+      alloc(mb, hold);
+      return send(res, 200, { ...info, allocatedMb: mb, heldForSec: hold, rssMb: rssMb() });
+    }
     case '/work': {
       const ms = Math.min(Number(url.searchParams.get('ms') || 100), 5000);
       return burn(ms).then(() => {
@@ -86,18 +155,30 @@ const server = http.createServer((req, res) => {
         send(res, 200, { ...info, served, workMs: ms, tookMs: Date.now() - t0, queued: queued() });
       });
     }
-    default:
+    default: {
+      const base = () => ({ ...info, served, uptimeSec: Math.round((Date.now() - started) / 1000), time: new Date().toISOString() });
+      if (MODE === 'quotes') {
+        const denied = checkAuth(req);
+        if (denied) {
+          console.log(`401 ${denied}`);
+          return send(res, 401, { pod: info.pod, error: `401 Unauthorized: ${denied}` });
+        }
+        served++;
+        return send(res, 200, { ...base(), quote: QUOTE_LIST[Math.floor(Math.random() * QUOTE_LIST.length)] });
+      }
       served++;
-      return send(res, 200, {
-        ...info,
-        served,
-        uptimeSec: Math.round((Date.now() - started) / 1000),
-        time: new Date().toISOString(),
+      if (!QUOTES.url) return send(res, 200, base());
+      return callQuotes().then((q) => {
+        if (q.status === 200) return send(res, 200, { ...base(), quote: { text: q.body.quote, from: q.body.pod } });
+        const why = q.status ? `quotes answered ${q.body?.error || q.status}` : `cannot reach ${QUOTES.url}: ${q.error}`;
+        console.log(`502 ${why}`);
+        return send(res, 502, { ...info, error: why, calledAs: QUOTES.username || '(no username)', upstream: QUOTES.url, upstreamPod: q.body?.pod });
       });
+    }
   }
 });
 
-server.listen(PORT, () => console.log(`echo ${info.version} listening on :${PORT} as ${info.pod} on ${info.node}`));
+server.listen(PORT, () => console.log(`${MODE} ${info.version} listening on :${PORT} as ${info.pod} on ${info.node}${QUOTES.url ? ` (calls ${QUOTES.url} as ${QUOTES.username})` : ''}`));
 
 // Graceful shutdown: fail readiness first so the Service stops sending traffic,
 // then finish in-flight requests. This is what Kubernetes expects on SIGTERM.

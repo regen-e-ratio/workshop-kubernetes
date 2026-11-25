@@ -45,6 +45,13 @@ spec:
               valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
             - name: POD_IP
               valueFrom: { fieldRef: { fieldPath: status.podIP } }
+            # Lab step "Connect echo to quotes": uncomment the 6 lines below.
+            # - name: QUOTES_URL
+            #   valueFrom: { configMapKeyRef: { name: quotes-config, key: url } }
+            # - name: QUOTES_USERNAME
+            #   valueFrom: { configMapKeyRef: { name: quotes-config, key: username } }
+            # - name: QUOTES_PASSWORD
+            #   valueFrom: { secretKeyRef: { name: quotes-secret, key: password } }
           resources:
             requests:
               cpu: 100m

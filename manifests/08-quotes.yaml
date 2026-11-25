@@ -1,0 +1,77 @@
+# Service B: "quotes". From the next steps on, echo (service A) calls it to build its answer:
+#   you -> Service echo -> an echo pod -> Service quotes -> a quotes pod
+# quotes only answers callers that send the right username and password. It reads which
+# ones to accept from a ConfigMap and a Secret... which don't exist yet.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: quotes
+  namespace: workshop
+  labels:
+    app: quotes
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: quotes
+  template:
+    metadata:
+      labels:
+        app: quotes
+    spec:
+      containers:
+        - name: quotes
+          image: workshop/echo:1.0        # same image as echo, started in another role
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: MODE
+              value: "quotes"
+            - name: COLOR
+              value: "#10b981"
+            - name: QUOTES_USERNAME       # the one caller quotes accepts...
+              valueFrom:
+                configMapKeyRef:
+                  name: quotes-config
+                  key: username
+            - name: QUOTES_PASSWORD       # ...and the password it must send
+              valueFrom:
+                secretKeyRef:
+                  name: quotes-secret
+                  key: password
+            - name: POD_NAME
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            - name: NODE_NAME
+              valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
+            - name: POD_IP
+              valueFrom: { fieldRef: { fieldPath: status.podIP } }
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 2
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 5
+---
+# Inside the cluster, echo reaches it as http://quotes (same namespace) or
+# http://quotes.workshop.svc.cluster.local (from anywhere).
+apiVersion: v1
+kind: Service
+metadata:
+  name: quotes
+  namespace: workshop
+spec:
+  selector:
+    app: quotes
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

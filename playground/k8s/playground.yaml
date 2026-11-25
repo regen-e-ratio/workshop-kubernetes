@@ -18,7 +18,7 @@ metadata:
   name: playground
 rules:
   - apiGroups: [""]
-    resources: [namespaces, nodes, pods, pods/log, services, services/proxy, endpoints, configmaps, events, serviceaccounts, persistentvolumeclaims, resourcequotas, limitranges]
+    resources: [namespaces, nodes, pods, pods/log, services, services/proxy, endpoints, configmaps, secrets, events, serviceaccounts, persistentvolumeclaims, resourcequotas, limitranges]
     verbs: ["*"]
   - apiGroups: [apps]
     resources: ["*"]

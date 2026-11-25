@@ -2,8 +2,9 @@
 
 Open the playground at **http://localhost:30000**. The steps run across the top of the page; each one has a
 short explanation, tasks that tick themselves off when the cluster reaches the right state, and a YAML file
-with numbered notes on the lines that matter. This handout has the same 16 steps, plus the `kubectl` commands
-for each, so you can do everything in a terminal too.
+with numbered notes on the lines that matter. This handout has the same 21 steps, plus the `kubectl` commands
+for each, so you can do everything in a terminal too. Run them from the repo folder; setup points kubectl at
+the lab cluster (if not: `kubectl config use-context kind-workshop`).
 
 A few habits that help:
 
@@ -19,17 +20,25 @@ A few habits that help:
 
 ## Set up
 
-### 1 · Create a namespace
-File: `00-namespace.yaml` — Apply it.
+### 1 · Create a namespace with kubectl
+File: `00-namespace.yaml` — but this one you apply **from your terminal**. The page has no Apply button here.
 ```bash
 kubectl apply -f manifests/00-namespace.yaml
 kubectl get namespaces
+kubectl label namespace workshop owner=your-name     # put your name
+kubectl get namespace workshop --show-labels
 ```
-A namespace is a named area of the cluster: one per team, per environment, or per student. The cluster view
-shows the 3 nodes; nothing runs on them yet.
+A namespace is a named area of the cluster: one per team, per environment, or per student.
+
+Watch the page while you run these. Within a second it shows the namespace, logs
+“👀 Namespace/workshop created by kubectl apply” in Activity, and later the label change too (also visible in
+**Cluster’s copy**). The page created none of it: like kubectl, it is just a client of the Kubernetes API, and it
+reads `metadata.managedFields` to tell who made each change. That works for every step: anything you do with
+kubectl shows up on the page.
 
 ### 2 · Add configuration
-File: `01-configmap.yaml` — Apply it.
+File: `01-configmap.yaml` — Apply it, from the page this time (the **Apply** button makes the same call as
+`kubectl apply`) or from the terminal.
 ```bash
 kubectl apply -f manifests/01-configmap.yaml
 kubectl -n workshop get configmap echo-config -o yaml
@@ -134,9 +143,85 @@ kubectl -n workshop rollout undo deployment/echo        # instant rollback
 
 ---
 
+## Connect
+
+### 12 · Deploy a second service
+File: `08-quotes.yaml` — Apply it. **quotes** is service B: echo (service A, the one you call) will soon ask it
+for a quote. quotes only answers callers that send the right username and password, and it reads those from a
+ConfigMap and a Secret that don't exist yet.
+```bash
+kubectl apply -f manifests/08-quotes.yaml
+kubectl -n workshop get pods -l app=quotes            # CreateContainerConfigError
+kubectl -n workshop describe pods -l app=quotes       # configmap "quotes-config" not found
+```
+❓ Is the pod broken, or waiting? *(waiting: the kubelet retries until the ConfigMap and Secret exist)*
+
+### 13 · Add a ConfigMap and a Secret
+File: `09-quotes-config.yaml` — Apply it. The quotes pods start by themselves. Then call quotes yourself
+(Traffic → service **quotes**): **401**, because you sent no credentials.
+```bash
+kubectl apply -f manifests/09-quotes-config.yaml
+kubectl -n workshop get secret quotes-secret -o yaml
+kubectl -n workshop get secret quotes-secret -o jsonpath='{.data.password}' | base64 -d
+```
+Windows PowerShell:
+`[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String((kubectl -n workshop get secret quotes-secret -o jsonpath='{.data.password}')))`
+
+You wrote `stringData`; the cluster stored `data`, base64-encoded (compare in **Cluster’s copy**). Base64 is an
+encoding, not encryption. What makes a Secret different from a ConfigMap is that access to it can be restricted
+separately (RBAC), its values are hidden from `kubectl describe`, and it can be encrypted at rest.
+*This password is fake and sits in git only to keep the lab short; real secrets stay out of git.*
+
+### 14 · Connect echo to quotes
+File: `02-deployment.yaml` — under `env`, uncomment the 6 `QUOTES_` lines (**Show solution** does it for you),
+then Apply. Send a request to echo: the answer now has a `quote` and the quotes pod it came from.
+```
+you → Service echo → an echo pod → Service quotes (http://quotes) → a quotes pod
+```
+```bash
+kubectl -n workshop exec deploy/echo -- env | grep QUOTES     # the Secret's value, in plain text
+```
+❓ Who can read that password now? *(anyone who can read the Secret, or exec into an echo pod)*
+
+### 15 · Change the password
+File: `09-quotes-config.yaml` — change `password`, Apply, and send a request: it still works. Both sides read the
+value when their container **started**. Restart echo only, and echo answers **502** (quotes said 401). Restart
+quotes too, and the quotes come back.
+```bash
+kubectl -n workshop rollout restart deployment/echo
+kubectl -n workshop rollout restart deployment/quotes
+```
+Secrets mounted as files get updated in running pods (after a minute or so), but the app still has to re-read
+them. Real rotations let both passwords work for a while.
+
+---
+
 ## Scale
 
-### 12 · Define an SLO
+### 16 · Experiment with CPU and memory
+File: `02-deployment.yaml`, the `resources` block. **requests** are what the scheduler reserves; **limits** are
+the most a container may use. Over its CPU limit a container is *throttled* (slower); over its memory limit it is
+*killed* (OOMKilled). Try each one:
+
+1. **CPU** — send `/work?ms=100` and note `tookMs` (~150 ms). Set `limits.cpu: 100m`, Apply, send it again
+   (~1000 ms). Slower, but nothing breaks.
+2. **Memory** — send `/alloc?mb=30` (fine), then `/alloc?mb=200`, far past `limits.memory: 128Mi`. The kernel
+   kills the container (sometimes just after the answer got out): the pod shows `OOMKilled` and its restart
+   counter goes up.
+3. **Scheduling** — set both `requests.memory` and `limits.memory` to `64Gi` and Apply. The new pod stays
+   **Pending** (drawn above the nodes): no node has 64Gi free. The old pods keep serving (`maxUnavailable: 0`).
+   Requests must not exceed limits, so change both, or the API server rejects it.
+
+Then put back 100m / 500m CPU and 32Mi / 128Mi memory and Apply. The next steps need them.
+```bash
+kubectl -n workshop top pods
+kubectl -n workshop describe pod <pod-name>      # Last State: Terminated, Reason: OOMKilled, Exit Code: 137
+kubectl -n workshop get events --field-selector reason=FailedScheduling
+```
+❓ Why kill for memory but only slow down for CPU? *(CPU time can be shared out more thinly; memory already
+handed out can't be taken back)*
+
+### 17 · Define an SLO
 File: `07-slo.yaml` — read it, then Apply. An **SLO** (service level objective) is a measurable promise:
 *95% of requests to echo answered within 500 ms, at most 1% failing, judged over the last 30 seconds.*
 It is a ConfigMap, so it's YAML like everything else; the playground reads it and the **SLO** panel appears.
@@ -145,7 +230,7 @@ From now on every load test against echo is judged against it.
 Why p95 and not the average? Averages hide the slow requests that users actually notice.
 Real SLOs use windows of days or weeks; 30 s keeps the lab fast.
 
-### 13 · Break the SLO with fixed replicas
+### 18 · Break the SLO with fixed replicas
 File: `02-deployment.yaml` — set `replicas: 1` and Apply. (If you created an HPA in an earlier run, delete it
 first: open `05-hpa.yaml` and press **Delete**.)
 
@@ -159,8 +244,8 @@ kubectl -n workshop top pods       # the pod sits at its 500m limit
 ❓ The pod is still *ready* and nothing is failing. Why is the SLO broken anyway? *(every request is answered
 correctly, just far too late: latency is part of the promise)*
 
-### 14 · Meet the SLO with an HPA
-File: `05-hpa.yaml` — Apply it, then run the **SLO load test** again. Usually it starts like step 13: 1 pod,
+### 19 · Meet the SLO with an HPA
+File: `05-hpa.yaml` — Apply it, then run the **SLO load test** again. Usually it starts like step 18: 1 pod,
 latency climbing. Then CPU passes the 50% target, the HPA adds pods, the queue drains, and the SLO turns
 **MET**. Compare both runs at the bottom of the SLO panel.
 ```bash
@@ -171,7 +256,7 @@ The formula: `desired = ceil(current × currentCPU / targetCPU)`, with CPU as a 
 **request** (100m). That is why requests matter.
 
 Real clusters lag: metrics-server scrapes about every 15 s and the HPA checks every 15 s, so expect 30–60 s
-before pods are added. If the pod was still busy from step 13, the HPA may add pods before the load starts, and
+before pods are added. If the pod was still busy from step 18, the HPA may add pods before the load starts, and
 the SLO stays green throughout. When the load stops, the HPA scales back down after the 30 s
 `stabilizationWindowSeconds`.
 
@@ -179,12 +264,12 @@ the SLO stays green throughout. When the load stops, the HPA scales back down af
 
 ## Bonus
 
-### 15 · Debug a broken Service
+### 20 · Debug a broken Service
 File: `extras/broken-selector.yaml` — Apply it, pick **echo-broken** in the Traffic panel and send a request. It
 fails. Look at its endpoints (it's drawn in red with 0 endpoints), compare its selector with the pod labels, fix
 the typo in the editor and Apply again.
 
-### 16 · Lock it down with a NetworkPolicy
+### 21 · Lock it down with a NetworkPolicy
 File: `06-networkpolicy.yaml` — Apply it, together with the client pod `extras/curl-client.yaml`
 (labelled `role: frontend`).
 ```bash
@@ -219,4 +304,8 @@ kubectl delete namespace workshop
 | `kubectl get <kind> <name> -o yaml` | what the cluster stored (the UI's “Cluster’s copy”) |
 | `kubectl top pods` | CPU and memory per pod (needs metrics-server) |
 | `kubectl explain deployment.spec` | built-in API docs |
+| `kubectl label <kind> <name> key=value` | add a label (`key-` removes it) |
+| `kubectl rollout restart deployment/<name>` | new pods with the same spec: re-reads ConfigMaps and Secrets |
+| `kubectl get secret <name> -o jsonpath='{.data.<key>}'` | a Secret value, base64-encoded |
+| `kubectl config use-context kind-workshop` | point kubectl at the lab cluster |
 | `kubectl get events --sort-by=.lastTimestamp` | what happened recently |

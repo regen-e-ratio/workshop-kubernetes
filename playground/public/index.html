@@ -34,6 +34,7 @@
           <h1 id="step-title"></h1>
         </div>
         <div class="step-intro" id="step-intro"></div>
+        <div class="cmds" id="step-cmds"></div>
         <ul class="tasks" id="step-tasks"></ul>
         <p class="watch" id="step-watch"></p>
         <div class="row gap step-nav">
@@ -81,7 +82,7 @@
       </div>
 
       <div class="card">
-        <div class="card-h"><h2>Activity</h2><span class="muted small">the kubectl command for each thing you do</span></div>
+        <div class="card-h"><h2>Activity</h2><span class="muted small">the kubectl command for what you do here, and 👀 changes made elsewhere</span></div>
         <div class="activity" id="activity"><span class="muted small">Nothing yet. Apply your first YAML.</span></div>
       </div>
     </section>
@@ -102,6 +103,7 @@
         <div class="topo" id="topo">
           <svg class="wires" id="wires"></svg>
           <div class="svc-row" id="svc-row"></div>
+          <div class="unsched" id="unsched" hidden><div class="unsched-h">Pending: no node has room for these pods’ requests</div><div class="pods"></div></div>
           <div class="nodes" id="nodes"></div>
         </div>
       </div>

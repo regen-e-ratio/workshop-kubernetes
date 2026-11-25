@@ -19,11 +19,21 @@ const hash = (s) => {
 const matches = (sel, labels) => Object.keys(sel || {}).length > 0 && Object.entries(sel).every(([k, v]) => labels[k] === v);
 const cpuToMilli = (q) => (q == null ? 0 : String(q).endsWith('m') ? parseFloat(q) : parseFloat(q) * 1000);
 const env = (c, n) => (c?.env || []).find((e) => e.name === n);
+function memToMi(q) {
+  if (q == null) return 0;
+  const m = String(q).match(/^([\d.]+)([A-Za-z]*)$/);
+  if (!m) return 0;
+  const units = { Ki: 1 / 1024, Mi: 1, Gi: 1024, Ti: 1048576, K: 1e3 / 1048576, M: 1e6 / 1048576, G: 1e9 / 1048576, '': 1 / 1048576 };
+  return parseFloat(m[1]) * (units[m[2]] ?? 1 / 1048576);
+}
+const BASE_MEM_MI = 45; // what a Node.js process uses before doing anything
+const QUOTE_LIST = ['Cattle, not pets.', 'A pod is mortal. A Deployment is not.', 'Labels are cheap. Use them.', 'Latency is part of correctness.', 'Requests are for the scheduler; limits are for the kernel.'];
 
 class MockBackend {
   constructor() {
     this.namespaces = new Set(['default', 'kube-system', 'kube-public', 'kube-node-lease', 'playground']);
     this.terminating = new Set(); // namespaces being deleted
+    this.nsLabels = new Map();
     this.objs = new Map(); // kind/ns/name -> manifest
     this.rs = new Map(); // ns/name -> {name, ns, deployment, key, template, replicas, revision, hash}
     this.pods = new Map(); // ns/name -> sim pod
@@ -55,6 +65,7 @@ class MockBackend {
         if (!o?.kind || !o.metadata?.name) throw new Error('object needs kind and metadata.name');
         if (o.kind === 'Namespace') {
           this.namespaces.add(o.metadata.name);
+          this.nsLabels.set(o.metadata.name, { ...(this.nsLabels.get(o.metadata.name) || {}), ...(o.metadata.labels || {}) });
           out.push({ ok: true, ref: `Namespace/${o.metadata.name}`, msg: 'applied' });
           continue;
         }
@@ -62,7 +73,22 @@ class MockBackend {
         if (!this.namespaces.has(n)) throw new Error(`namespaces "${n}" not found`);
         if (this.terminating.has(n)) throw new Error(`unable to create new content in namespace ${n} because it is being terminated`);
         o.metadata.namespace = n;
+        if (o.kind === 'Secret') {
+          // like the API server: stringData is write-only; it is stored base64-encoded under data
+          o.data = { ...(o.data || {}) };
+          for (const [k, v] of Object.entries(o.stringData || {})) o.data[k] = Buffer.from(String(v)).toString('base64');
+          delete o.stringData;
+          o.type ??= 'Opaque';
+        }
         if (o.kind === 'Deployment') {
+          (o.spec?.template?.spec?.containers || []).forEach((c, i) => {
+            const r = c.resources || {};
+            for (const [res, conv] of [['cpu', cpuToMilli], ['memory', memToMi]]) {
+              const req = r.requests?.[res], lim = r.limits?.[res];
+              if (req != null && lim != null && conv(req) > conv(lim))
+                throw new Error(`Deployment.apps "${o.metadata.name}" is invalid: spec.template.spec.containers[${i}].resources.requests: Invalid value: "${req}": must be less than or equal to ${res} limit of ${lim}`);
+            }
+          });
           if (!matches(o.spec?.selector?.matchLabels, o.spec?.template?.metadata?.labels || {}))
             throw new Error('`selector` does not match template `labels`');
           const prev = this.objs.get(this.key('Deployment', n, o.metadata.name));
@@ -92,6 +118,7 @@ class MockBackend {
       const n = o.metadata?.namespace || ns;
       if (o.kind === 'Namespace') {
         this.namespaces.delete(o.metadata.name);
+        this.nsLabels.delete(o.metadata.name);
         for (const k of [...this.objs.keys()]) if (k.split('/')[1] === o.metadata.name) this.objs.delete(k);
         out.push({ ok: true, ref: `Namespace/${o.metadata.name}`, msg: 'deleted' });
         continue;
@@ -118,7 +145,7 @@ class MockBackend {
       if (o.kind === 'Namespace') {
         const has = this.namespaces.has(o.metadata.name);
         return has
-          ? { ref, found: true, obj: { apiVersion: 'v1', kind: 'Namespace', metadata: { name: o.metadata.name, labels: { 'kubernetes.io/metadata.name': o.metadata.name } }, spec: { finalizers: ['kubernetes'] }, status: { phase: this.terminating.has(o.metadata.name) ? 'Terminating' : 'Active' } } }
+          ? { ref, found: true, obj: { apiVersion: 'v1', kind: 'Namespace', metadata: { name: o.metadata.name, labels: { ...(this.nsLabels.get(o.metadata.name) || {}), 'kubernetes.io/metadata.name': o.metadata.name } }, spec: { finalizers: ['kubernetes'] }, status: { phase: this.terminating.has(o.metadata.name) ? 'Terminating' : 'Active' } } }
           : { ref, found: false, error: 'not found' };
       }
       const src = this.objs.get(this.key(o.kind, n, o.metadata?.name));
@@ -160,6 +187,7 @@ class MockBackend {
     this.hpaRecs = {};
     setTimeout(() => {
       this.namespaces.delete(ns);
+      this.nsLabels.delete(ns);
       this.terminating.delete(ns);
       this.events = this.events.filter((e) => e.ns !== ns);
     }, 3500);
@@ -213,9 +241,12 @@ class MockBackend {
         this.event(ns, 'Normal', 'ScalingReplicaSet', `Deployment/${d.metadata.name}`, `Created new replica set ${cur.name}`);
       }
       const desired = d.spec.replicas;
+      const readyOf = (r) => this.podsOfRs(r).filter((p) => p.ready).length;
+      // like the real controller: old pods that aren't available are removed first,
+      // so a stuck rollout (say, pods nobody can schedule) can be replaced by a new one
+      for (const r of mine) if (r !== cur && r.replicas > readyOf(r)) r.replicas = readyOf(r);
       const olds = mine.filter((r) => r !== cur && r.replicas > 0);
       const oldTotal = olds.reduce((a, r) => a + r.replicas, 0);
-      const readyOf = (r) => this.podsOfRs(r).filter((p) => p.ready).length;
       if (cur.replicas > desired) cur.replicas = desired;
       if (oldTotal === 0) cur.replicas = desired;
       else {
@@ -253,25 +284,74 @@ class MockBackend {
         if (now - p.terminatingSince > 2500) this.pods.delete(k);
         continue;
       }
-      if (p.status === 'Error' && now - p.crashedAt > 1500) {
-        p.status = 'Running';
-        p.started = now;
+      if (p.status === 'Unschedulable') continue;
+      if ((p.status === 'Error' || p.status === 'OOMKilled') && now - p.crashedAt > 1500) {
         p.restarts++;
-        p.logs.push(`echo ${p.version} listening on :8080 as ${p.name} on ${p.node}`);
+        this.startContainer(p, now);
       }
       if (p.status === 'Pending' && age > 400) {
         p.status = 'ContainerCreating';
         this.event(p.ns, 'Normal', 'Scheduled', `Pod/${p.name}`, `Successfully assigned ${p.ns}/${p.name} to ${p.node}`);
       }
-      if (p.status === 'ContainerCreating' && age > 1400) {
-        p.status = 'Running';
-        p.started = now;
-        p.ip = `10.244.${NODES.findIndex((n) => n.name === p.node)}.${this.ipSeq++ % 250 + 2}`;
-        p.logs.push(`echo ${p.version} listening on :8080 as ${p.name} on ${p.node}`);
-        this.event(p.ns, 'Normal', 'Started', `Pod/${p.name}`, 'Started container echo');
-      }
+      if (p.status === 'ContainerCreating' && age > 1400) this.startContainer(p, now);
+      if (p.status === 'CreateContainerConfigError' && now > p.retryAt) this.startContainer(p, now);
       p.ready = p.status === 'Running' && now - p.started > 1500 && p.readyFlag;
     }
+  }
+
+  // The kubelet starts the container. Environment variables are resolved now, from the
+  // ConfigMaps and Secrets as they are at this moment, and never again while it runs.
+  startContainer(p, now) {
+    const r = this.resolveEnv(p.ns, p.container);
+    if (r.error) {
+      if (p.status !== 'CreateContainerConfigError') this.event(p.ns, 'Warning', 'Failed', `Pod/${p.name}`, `Error: ${r.error}`);
+      p.status = 'CreateContainerConfigError';
+      p.message = r.error;
+      p.retryAt = now + 2000;
+      return;
+    }
+    p.env = r.env;
+    p.message = undefined;
+    p.greeting = r.env.MESSAGE ?? 'Hello from Kubernetes!';
+    p.mode = r.env.MODE || 'echo';
+    p.status = 'Running';
+    p.started = now;
+    p.held = [];
+    if (!p.ip) p.ip = `10.244.${NODES.findIndex((n) => n.name === p.node)}.${this.ipSeq++ % 250 + 2}`;
+    p.logs.push(`${p.mode} ${p.version || 'v1'} listening on :8080 as ${p.name} on ${p.node}${r.env.QUOTES_URL && p.mode !== 'quotes' ? ` (calls ${r.env.QUOTES_URL} as ${r.env.QUOTES_USERNAME})` : ''}`);
+    this.event(p.ns, 'Normal', 'Started', `Pod/${p.name}`, `Started container ${p.container.name || 'app'}`);
+  }
+
+  resolveEnv(ns, c) {
+    const out = {};
+    for (const e of c.env || []) {
+      if (e.value != null) { out[e.name] = String(e.value); continue; }
+      const cm = e.valueFrom?.configMapKeyRef, sk = e.valueFrom?.secretKeyRef;
+      if (!cm && !sk) continue;
+      const ref = cm || sk, kind = cm ? 'ConfigMap' : 'Secret';
+      const o = this.objs.get(this.key(kind, ns, ref.name));
+      if (!o) { if (ref.optional) continue; return { error: `${kind.toLowerCase()} "${ref.name}" not found` }; }
+      const raw = o.data?.[ref.key];
+      if (raw == null) { if (ref.optional) continue; return { error: `couldn't find key ${ref.key} in ${kind} ${ns}/${ref.name}` }; }
+      out[e.name] = cm ? String(raw) : Buffer.from(raw, 'base64').toString();
+    }
+    return { env: out };
+  }
+
+  crash(p, reason) {
+    p.status = reason;
+    p.lastReason = reason;
+    p.lastExitCode = reason === 'OOMKilled' ? 137 : 1;
+    p.crashedAt = Date.now();
+    p.ready = false;
+    p.held = [];
+    p.busyUntil = 0;
+    this.event(p.ns, 'Warning', 'BackOff', `Pod/${p.name}`, `Container ${p.container.name || 'app'} ${reason === 'OOMKilled' ? 'was OOMKilled (used more memory than its limit)' : 'exited with code 1'}, restarting`);
+  }
+
+  memOf(p, now = Date.now()) {
+    p.held = (p.held || []).filter((h) => h.until > now);
+    return BASE_MEM_MI + Math.min(10, p.served / 500) + p.held.reduce((a, h) => a + h.mb, 0);
   }
 
   podsOfRs(r) {
@@ -283,18 +363,24 @@ class MockBackend {
     const workers = NODES.filter((n) => !n.tainted);
     const count = (n) => [...this.pods.values()].filter((p) => p.node === n.name && p.status !== 'Terminating').length;
     const node = workers.sort((a, b) => count(a) - count(b))[0];
-    const cmRef = env(c, 'MESSAGE')?.valueFrom?.configMapKeyRef;
-    const cm = cmRef && this.objs.get(this.key('ConfigMap', ns, cmRef.name));
     const p = {
       ns, name: tpl.metadata.name, labels: tpl.metadata.labels || {}, rs: rs?.name, deployment: rs?.deployment,
       node: node.name, created: Date.now(), status: 'Pending', ready: false, readyFlag: true, restarts: 0,
-      image: c.image, version: env(c, 'VERSION')?.value, color: env(c, 'COLOR')?.value,
-      message: cm?.data?.[cmRef.key] ?? env(c, 'MESSAGE')?.value ?? 'Hello from Kubernetes!',
+      image: c.image, version: env(c, 'VERSION')?.value, color: env(c, 'COLOR')?.value, container: c,
       cpuReqM: cpuToMilli(c.resources?.requests?.cpu), cpuLimM: cpuToMilli(c.resources?.limits?.cpu) || 1000,
-      busyUntil: 0, work: [], served: 0, logs: [],
+      memReqMi: memToMi(c.resources?.requests?.memory), memLimMi: memToMi(c.resources?.limits?.memory),
+      busyUntil: 0, work: [], served: 0, logs: [], held: [],
     };
     this.pods.set(`${ns}/${p.name}`, p);
     this.event(ns, 'Normal', 'SuccessfulCreate', rs ? `ReplicaSet/${rs.name}` : `Pod/${p.name}`, `Created pod: ${p.name}`);
+    // the scheduler: a pod only goes where its *requests* fit
+    if (p.memReqMi > node.memMi || p.cpuReqM > node.cpuM) {
+      const what = p.memReqMi > node.memMi ? 'memory' : 'cpu';
+      p.node = undefined;
+      p.status = 'Unschedulable';
+      p.message = `0/3 nodes are available: 1 node(s) had untolerated taint {node-role.kubernetes.io/control-plane: }, 2 Insufficient ${what}. preemption: 0/3 nodes are available: 3 Preemption is not helpful for scheduling.`;
+      this.event(ns, 'Warning', 'FailedScheduling', `Pod/${p.name}`, p.message);
+    }
   }
 
   terminate(p) {
@@ -351,8 +437,9 @@ class MockBackend {
       name: p.name, status: p.status, phase: p.status === 'Running' ? 'Running' : 'Pending', ready: p.ready, ip: p.ip,
       node: p.node, labels: p.labels, replicaset: p.rs, deployment: p.deployment, restarts: p.restarts,
       created: new Date(p.created).toISOString(), image: p.image, version: p.version, color: p.color,
-      cpuReqM: p.cpuReqM, cpuLimM: p.cpuLimM,
-      usage: p.status === 'Running' ? { cpuM: this.cpuOf(p, now), memMi: 18 + Math.min(40, p.served / 200) } : undefined,
+      cpuReqM: p.cpuReqM, cpuLimM: p.cpuLimM, memReqMi: p.memReqMi, memLimMi: p.memLimMi,
+      message: p.message, lastReason: p.lastReason, lastExitCode: p.lastExitCode,
+      usage: p.status === 'Running' ? { cpuM: this.cpuOf(p, now), memMi: this.memOf(p, now) } : undefined,
     });
     const services = this.list('Service', ns).map((s) => ({
       name: s.metadata.name, type: s.spec.type || 'ClusterIP',
@@ -381,6 +468,8 @@ class MockBackend {
           updated: dp.filter((p) => p.rs === curRs?.name).length, available: dp.filter((p) => p.ready).length,
           selector: d.spec.selector.matchLabels, image: c.image, version: env(c, 'VERSION')?.value, color: env(c, 'COLOR')?.value,
           strategy: d.spec.strategy?.type || 'RollingUpdate',
+          res: { cpuReqM: cpuToMilli(c.resources?.requests?.cpu), cpuLimM: cpuToMilli(c.resources?.limits?.cpu), memReqMi: memToMi(c.resources?.requests?.memory), memLimMi: memToMi(c.resources?.limits?.memory) },
+          envNames: (c.env || []).map((e) => e.name),
         };
       }),
       replicasets: [...this.rs.values()].filter((r) => r.ns === ns).map((r) => ({
@@ -401,6 +490,12 @@ class MockBackend {
       }),
       netpols: this.list('NetworkPolicy', ns).map((n) => ({ name: n.metadata.name, podSelector: n.spec.podSelector?.matchLabels || {} })),
       configmaps: this.list('ConfigMap', ns).map((c) => ({ name: c.metadata.name, data: c.data || {} })),
+      secrets: this.list('Secret', ns).map((x) => ({
+        name: x.metadata.name, type: x.type, keys: Object.keys(x.data || {}),
+        fp: Object.fromEntries(Object.entries(x.data || {}).map(([k, v]) => [k, hash(Buffer.from(v, 'base64').toString())])),
+      })),
+      namespaceLabels: this.nsLabels.get(ns) || {},
+      changes: [], // the simulator has no kubectl, so nothing changes behind the page's back
       events: this.events.filter((e) => e.ns === ns).slice(0, 60),
       metricsAvailable: true,
       errors: [],
@@ -408,7 +503,7 @@ class MockBackend {
   }
 
   // ---------- data plane ----------
-  async callService({ ns, service, path, keepAlive, worker }) {
+  async callService({ ns, service, path, keepAlive, worker, auth }) {
     const t0 = performance.now();
     const s = this.objs.get(this.key('Service', ns, service));
     if (!s) return { ok: false, status: 404, ms: 1, error: `services "${service}" not found` };
@@ -430,11 +525,46 @@ class MockBackend {
       return this.reply(p, t0, { ready: p.readyFlag });
     }
     if (u.pathname === '/crash') {
-      p.status = 'Error';
-      p.crashedAt = now;
-      p.ready = false;
-      this.event(ns, 'Warning', 'BackOff', `Pod/${p.name}`, 'Container echo exited with code 1, restarting');
+      this.crash(p, 'Error');
       return this.reply(p, t0, { crashing: true });
+    }
+    if (u.pathname === '/alloc') {
+      const mb = Math.max(1, Math.min(Number(u.searchParams.get('mb') || 50), 2048));
+      const hold = Math.max(1, Math.min(Number(u.searchParams.get('hold') || 15), 120));
+      const used = this.memOf(p, now) + mb;
+      await sleep(20 + mb / 5);
+      if (p.memLimMi && used > p.memLimMi) {
+        this.crash(p, 'OOMKilled');
+        return { ok: false, status: 503, ms: performance.now() - t0, error: `error trying to reach service: EOF (pod ${p.name} was killed mid-request)` };
+      }
+      p.held.push({ mb, until: now + hold * 1000 });
+      return this.reply(p, t0, { allocatedMb: mb, heldForSec: hold, rssMb: Math.round(used) });
+    }
+    if (u.pathname === '/' && p.mode === 'quotes') {
+      await sleep(2 + Math.random() * 3);
+      const e = p.env || {};
+      const denied = !auth ? 'no username or password sent'
+        : auth.user !== e.QUOTES_USERNAME ? `unknown user "${auth.user}"`
+        : auth.pass !== e.QUOTES_PASSWORD ? `wrong password for user "${auth.user}"` : null;
+      if (denied) return { ok: false, status: 401, ms: performance.now() - t0, pod: p.name, body: { pod: p.name, error: `401 Unauthorized: ${denied}` } };
+      p.served++;
+      return this.reply(p, t0, { quote: QUOTE_LIST[Math.floor(Math.random() * QUOTE_LIST.length)] });
+    }
+    if (u.pathname === '/' && p.env?.QUOTES_URL) {
+      const e = p.env;
+      const host = new URL(e.QUOTES_URL).hostname.split('.')[0];
+      const q = await this.callService({ ns, service: host, path: '/', auth: { user: e.QUOTES_USERNAME || '', pass: e.QUOTES_PASSWORD || '' } });
+      p.served++;
+      if (q.ok) {
+        const r = this.reply(p, t0, { uptimeSec: Math.round((Date.now() - p.started) / 1000), quote: { text: q.body.quote, from: q.pod } });
+        return { ...r, upstream: q.pod };
+      }
+      const why = q.status === 401 ? `quotes answered ${q.body.error}`
+        : q.status === 404 ? `cannot reach ${e.QUOTES_URL}: no such host (${host}): is there a Service with that name?`
+        : `cannot reach ${e.QUOTES_URL}: ${q.error}`;
+      p.logs.push(`502 ${why}`);
+      const body = { pod: p.name, node: p.node, podIP: p.ip, version: p.version, color: p.color, message: p.greeting, error: why, calledAs: e.QUOTES_USERNAME || '(no username)', upstream: e.QUOTES_URL, upstreamPod: q.pod };
+      return { ok: false, status: 502, ms: performance.now() - t0, pod: p.name, node: p.node, upstream: q.pod, body };
     }
     const workMs = u.pathname === '/work' ? Math.min(Number(u.searchParams.get('ms') || 100), 5000) : 1;
     const wall = workMs * 1000 / Math.min(p.cpuLimM, 1000); // CPU limit throttling
@@ -443,11 +573,11 @@ class MockBackend {
     p.work.push({ start, end: p.busyUntil });
     await sleep(p.busyUntil - now + 1 + Math.random() * 2);
     p.served++;
-    return this.reply(p, t0, u.pathname === '/work' ? { workMs } : { uptimeSec: Math.round((Date.now() - p.started) / 1000) });
+    return this.reply(p, t0, u.pathname === '/work' ? { workMs, tookMs: Math.round(performance.now() - t0) } : { uptimeSec: Math.round((Date.now() - p.started) / 1000) });
   }
 
   reply(p, t0, extra) {
-    const body = { pod: p.name, node: p.node, podIP: p.ip, version: p.version, color: p.color, message: p.message, served: p.served, ...extra };
+    const body = { pod: p.name, node: p.node, podIP: p.ip, version: p.version, color: p.color, message: p.greeting, served: p.served, ...extra };
     return { ok: true, status: 200, ms: performance.now() - t0, pod: p.name, node: p.node, body };
   }
 }

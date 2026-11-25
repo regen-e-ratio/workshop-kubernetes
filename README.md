@@ -4,15 +4,17 @@ A hands-on Kubernetes workshop for grad students. Everything runs **locally** on
 a 3-node cluster in Docker ([kind](https://kind.sigs.k8s.io/)), a tiny demo service, and the **K8s Playground** —
 a step-by-step web lab that talks to the Kubernetes API so you can *see* what your YAML does to the cluster.
 
-Students edit and apply real manifests, one concept per step: a namespace, a Deployment, a Service,
-scaling, self-healing, a rolling update, and finally an **SLO** that is broken with fixed replicas and met
-again with a **HorizontalPodAutoscaler**.
+Students start with `kubectl` and watch the page notice. Then they edit and apply real manifests, one concept
+per step: a Deployment, a Service, scaling, self-healing, a rolling update, a second service that echo calls with
+credentials from a **ConfigMap** and a **Secret**, CPU and memory **requests and limits** (throttling, OOMKilled,
+unschedulable pods), and finally an **SLO** that is broken with fixed replicas and met again with a
+**HorizontalPodAutoscaler**.
 
 
 ```
 k8s-workshop/
-├── apps/echo/            the service you deploy (Node.js, zero deps)
-├── manifests/            the YAML you apply, one concept per file (00 → 07)
+├── apps/echo/            the service you deploy (Node.js, zero deps); also plays "quotes"
+├── manifests/            the YAML you apply, one concept per file (00 → 09)
 │   └── extras/           v2 solution, debugging exercise, curl client
 ├── playground/           the web UI (Node.js server + vanilla JS front end)
 │   └── k8s/              how the playground deploys itself into the cluster
@@ -95,13 +97,19 @@ NetworkPolicies need `minikube start --cni=calico`.
 
 | Chapter | Steps | What students do |
 |---|---|---|
-| Set up | 1–2 | Apply a Namespace and a ConfigMap |
+| Set up | 1–2 | Create the namespace **with kubectl** and label it, watching the page pick up both changes; then apply a ConfigMap from the page |
 | Deploy | 3–4 | Apply the echo Deployment and a Service; watch pods get scheduled and wired up |
 | Network | 5–6 | Call the Service and watch different pods answer; reach it from the laptop through a NodePort |
 | Operate | 7–9 | Scale by editing `replicas`; delete pods, crash containers, fail readiness; load-test and compare keep-alive |
 | Release | 10–11 | Change the ConfigMap and discover pods need a restart; roll out v2 under load with zero errors |
-| Scale | 12–14 | Define an SLO in YAML, break it with `replicas: 1`, meet it again with an HPA |
-| Bonus | 15–16 | Debug a Service with a broken selector; lock echo down with a NetworkPolicy |
+| Connect | 12–15 | Deploy service B (`quotes`) before its config exists (CreateContainerConfigError); add a ConfigMap and a Secret and decode the "secret"; connect echo to quotes; change the password and see why both sides must restart |
+| Scale | 16–19 | Experiment with CPU and memory (throttling, OOMKilled, a pod no node can take); define an SLO in YAML, break it with `replicas: 1`, meet it again with an HPA |
+| Bonus | 20–21 | Debug a Service with a broken selector; lock echo down with a NetworkPolicy |
+
+Service A calls service B like this: you → Service `echo` → an echo pod → Service `quotes` (cluster DNS:
+`http://quotes`) → a quotes pod. Both are the same image; `MODE=quotes` switches the role. echo sends the
+username from the ConfigMap `quotes-config` and the password from the Secret `quotes-secret`, and quotes checks
+them against the same two objects. The password is fake and lives in git only to keep the lab short.
 
 ## What the playground shows
 
@@ -110,22 +118,27 @@ Panels appear only when a step needs them, so the screen starts simple. Tick **s
 everything at once (handy for the instructor).
 
 * **Stepper and step card** — the steps grouped by chapter. Each step explains one concept, lists tasks that tick
-  themselves off by watching the cluster, and says what to look for.
+  themselves off by watching the cluster, and says what to look for. Steps that use the terminal list the
+  `kubectl` commands, each with a copy button. Step 1 is terminal only: the page hides its Apply button.
 * **YAML editor** — the centre of the lab: syntax highlighting, line numbers, numbered notes on the lines that matter
   in each step, and markers on lines changed since your last Apply ("the cluster doesn't know yet"). Apply and Delete
   use server-side apply, like `kubectl apply --server-side`. Your edits are kept per file; **Revert file** restores the
   original.
 * **Cluster’s copy** — the objects as the API server stored them, every line tagged as *your spec*, *added by the API
   server* (uid, defaults…) or *status* (written by controllers). This is desired vs actual state, made visible.
-* **Cluster view** — nodes, the pods on each (status, IP, version colour, CPU vs request/limit), and every Service wired
-  to the pods that are its endpoints (dashed = not ready). Requests animate along the wires to the pod that answered.
-  Click a pod for details, logs and, from step 8, a Delete button.
+* **Cluster view** — nodes, the pods on each (status, IP, version colour, CPU vs request/limit and, from step 16,
+  memory vs limit), and every Service wired to the pods that are its endpoints (dashed = not ready). Requests animate
+  along the wires to the pod that answered, and on to the quotes pod it called. Pods that no node can take wait in a
+  "Pending" box above the nodes. Click a pod for details, the reason it is stuck (as `kubectl describe` says it),
+  its last exit reason (e.g. OOMKilled), logs and, from step 8, a Delete button.
 * **Traffic** — single requests, then a load generator (max in flight, optional fixed req/s, keep-alive) with per-pod
   distribution, p50/p95 latency and a req/s chart.
 * **SLO** — the objective from `manifests/07-slo.yaml` (p95 ≤ 500 ms, ≤ 1% errors, 30 s window), a live MET / VIOLATED
   verdict for the running load test, a p95 chart against the threshold, and the past load tests side by side.
 * **Autoscaling** — HPA current/desired replicas, CPU vs target, the scaling formula, and a live chart.
-* **Activity** — every action prints the equivalent `kubectl` command, so nothing is magic.
+* **Activity** — every action prints the equivalent `kubectl` command, so nothing is magic. Changes made outside the
+  page (kubectl, another tool) are logged too, marked 👀, with who made them: the page reads `metadata.managedFields`
+  on every poll.
 * **Events** — `kubectl get events`, live.
 
 ### How the SLO is measured
@@ -146,6 +159,9 @@ with the HPA it settles around 200–300 ms on 10 pods.
 | CPU bars empty, HPA shows `<unknown>` | metrics-server needs ~60 s after start. Check `kubectl -n kube-system get pods`. |
 | The HPA already has several pods when the SLO test starts | The pod was still busy finishing the previous test's queue. Expected: the SLO simply stays green. Wait a minute between tests to see it go red first. |
 | A step won't tick, or the page looks out of date | Reload the page. Progress and edits are kept in the browser; **⟲ Reset lab** clears them together with the namespace. |
+| Step 1: `kubectl apply` talks to the wrong cluster | `kubectl config use-context kind-workshop` (setup sets it, but another tool may have changed it since). |
+| quotes pods stuck in `CreateContainerConfigError` | Expected in step 12: the ConfigMap and Secret come in step 13. Later on, check their names match the YAML. |
+| echo answers 502 | echo can't get a quote. The body says why: a 401 means echo and quotes disagree on the password (restart both after changing the Secret); "no such host" means the `quotes` Service is missing. |
 | "namespace is being terminated" when applying step 1 | A reset is still deleting the old namespace. Wait until the cluster view says it doesn't exist, then apply again. |
 | Port 30000 / 30080 already in use | Edit `cluster/kind-config.yaml` host ports, then teardown + setup. |
 | Windows: script blocked | Use `powershell -ExecutionPolicy Bypass -File …` as shown above. |

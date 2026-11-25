@@ -1,0 +1,23 @@
+# How to talk to quotes, split by how sensitive each value is.
+#   ConfigMap: ordinary settings. Fine to read, fine to commit to git.
+#   Secret:    sensitive values. Only people and apps allowed by RBAC may read it,
+#              but it is stored base64-ENCODED, not encrypted. Anyone who can read it can decode it.
+# This password is fake and lives in git to keep the lab simple. Real teams keep real
+# secrets out of git (Sealed Secrets, External Secrets + a vault, SOPS...).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: quotes-config
+  namespace: workshop
+data:
+  url: "http://quotes"        # cluster DNS: the Service name is enough inside the namespace
+  username: "echo"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: quotes-secret
+  namespace: workshop
+type: Opaque
+stringData:                   # you write plain text; the API server stores it base64-encoded under data:
+  password: "correct-horse-battery-staple"

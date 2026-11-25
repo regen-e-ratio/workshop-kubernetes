@@ -29,6 +29,8 @@ const S = {
   selectedSvc: null,
   hpaHistory: [],
   podEls: new Map(),
+  watchPrev: null,      // ref -> last outside change, to notice kubectl & co.
+  myDeletes: new Map(), // ref -> when this page deleted it
   drawerPod: null,
 };
 const saveFlags = () => store.set('flags', S.flags);
@@ -44,23 +46,45 @@ const svc = (s, name) => s.services.find((x) => x.name === name);
 const readyEps = (x) => (x ? x.endpoints.filter((e) => e.ready).length : 0);
 const bufHas = (file, re) => re.test(S.buf[file] ?? S.templates[file] ?? '');
 const appliedHas = (file, re) => re.test(S.applied[file] ?? '');
+// an experiment that happened once stays done, even after the cluster moves on
+const seen = (k, cond) => !!S.flags[k] || (!!cond && (flag(k), true));
+// "Show solution" for the Connect step: uncomment the QUOTES_ block (or add it if it's gone)
+const QUOTES_BLOCK = `            - name: QUOTES_URL
+              valueFrom: { configMapKeyRef: { name: quotes-config, key: url } }
+            - name: QUOTES_USERNAME
+              valueFrom: { configMapKeyRef: { name: quotes-config, key: username } }
+            - name: QUOTES_PASSWORD
+              valueFrom: { secretKeyRef: { name: quotes-secret, key: password } }
+`;
+function uncommentQuotes(t) {
+  t = t.replace(/^(\s*)# ((- name: QUOTES_|  valueFrom: \{ (configMap|secret)KeyRef: \{ name: quotes-).*)$/gm, '$1$2');
+  if (!/^\s+- name: QUOTES_PASSWORD/m.test(t)) t = t.replace(/^( +resources:)/m, QUOTES_BLOCK + '$1');
+  return t;
+}
+const ORIGINAL_PW = 'pwFp0';
 
 const STEPS = [
   {
-    chapter: 'Set up', title: 'Create a namespace', file: '00-namespace.yaml', unlock: ['nodes'],
-    intro: `<p>A namespace is a named area inside the cluster. Everything you create today goes in <code>workshop</code>.</p>
-      <p>This is about the smallest Kubernetes object there is: an <code>apiVersion</code>, a <code>kind</code> and a <code>name</code>. Read it, then press <b>Apply</b>.</p>`,
-    tasks: [{ t: 'Apply the YAML', ok: (s) => s.namespaces.includes(NS) }],
+    chapter: 'Set up', title: 'Create a namespace with kubectl', file: '00-namespace.yaml', unlock: ['nodes'], terminalOnly: true,
+    intro: `<p>A namespace is a named area inside the cluster. Everything you create today goes in <code>workshop</code>. The file below is about the smallest Kubernetes object there is: an <code>apiVersion</code>, a <code>kind</code> and a <code>name</code>.</p>
+      <p>Day to day you change a cluster with <b>kubectl</b>, the command-line client. This page is only a playground on top of the same Kubernetes API: it reads the cluster every second and shows what it finds. So create this first object from a terminal, in the repo folder, and watch the page notice.</p>
+      <p>Then add a label from the terminal too (put your name after <code>owner=</code>), and look for it in <b>Cluster’s copy</b>.</p>`,
+    cmds: ['kubectl apply -f manifests/00-namespace.yaml', 'kubectl get namespaces', 'kubectl label namespace workshop owner=your-name', 'kubectl get namespace workshop --show-labels'],
+    tasks: [
+      { t: 'kubectl apply: the page sees the new namespace', ok: (s) => s.namespaces.includes(NS) },
+      { t: 'kubectl label: the label shows up here', ok: (s) => 'owner' in (s.namespaceLabels || {}) },
+    ],
     notes: [
       { re: /^apiVersion:/, t: '<b>apiVersion + kind</b> tell the API server which type of object this is and which schema to check it against.' },
       { re: /^kind:/, t: '<b>kind: Namespace</b>. Every Kubernetes object has a kind: Pod, Deployment, Service…' },
       { re: /^\s+name:/, t: '<b>metadata.name</b> is how you, kubectl and other objects refer to it.' },
     ],
-    watch: 'On the right: your cluster’s 3 nodes. Nothing runs on them yet. Open “Cluster’s copy” after applying to see what Kubernetes stored.',
+    watch: 'On the right: your cluster’s 3 nodes. Nothing runs on them yet. The Activity panel logs every change this page sees that it didn’t make itself.',
   },
   {
     chapter: 'Set up', title: 'Add configuration', file: '01-configmap.yaml', unlock: ['configmaps'],
-    intro: `<p>A <b>ConfigMap</b> keeps configuration outside the container image, so one image can run with different settings in dev, staging and production.</p>`,
+    intro: `<p>A <b>ConfigMap</b> keeps configuration outside the container image, so one image can run with different settings in dev, staging and production.</p>
+      <p>From here on you can use either tool. The <b>Apply</b> button makes the same API call as <code>kubectl apply</code>, and the Activity panel shows the kubectl command for everything you do on this page. Anything you do with kubectl shows up here too.</p>`,
     tasks: [{ t: 'Apply the ConfigMap', ok: (s) => s.configmaps.some((c) => c.name === 'echo-config') }],
     notes: [
       { re: /^\s+namespace:/, t: '<b>metadata.namespace</b> puts the object in your namespace.' },
@@ -192,6 +216,96 @@ const STEPS = [
       { re: /name:\s*COLOR/, t: '<b>COLOR</b>: the pods’ colour in the cluster view, so you can watch v1 turn into v2.' },
     ],
     watch: 'Under Workloads: the new ReplicaSet (rev 2+) grows while the old one shrinks. Undo with kubectl rollout undo deployment/echo -n workshop.',
+  },
+  {
+    chapter: 'Connect', title: 'Deploy a second service', file: '08-quotes.yaml', unlock: ['secrets'],
+    intro: `<p>Real applications are many services calling each other. Meet <b>quotes</b>, service B. Soon <b>echo</b> (service A, the one you call) will ask quotes for a quote and put it in its answer.</p>
+      <p>quotes only answers a caller that sends the right username and password. It reads which ones to accept from a <b>ConfigMap</b> and a <b>Secret</b>, which don’t exist yet. Apply it anyway and see what Kubernetes does.</p>`,
+    tasks: [
+      { t: 'Apply quotes: a Deployment and a Service', ok: (s) => !!dep(s, 'quotes') && !!svc(s, 'quotes') },
+      { t: 'Its pods can’t start: CreateContainerConfigError', ok: (s) => seen('cfgErr', s.pods.some((p) => p.deployment === 'quotes' && p.status === 'CreateContainerConfigError')) },
+    ],
+    notes: [
+      { re: /^\s+image:/, t: '<b>image</b>: the same image as echo. <code>MODE: quotes</code> makes it play service B.' },
+      { re: /configMapKeyRef:/, t: '<b>configMapKeyRef</b>: the value of key <code>username</code> in ConfigMap <code>quotes-config</code>.' },
+      { re: /secretKeyRef:/, t: '<b>secretKeyRef</b>: the same, from a Secret. Inside the container it is just an environment variable.' },
+      { re: /^kind: Service/, t: '<b>Service quotes</b>: gives the quotes pods the DNS name <code>quotes</code>. That is the name echo will call.' },
+    ],
+    cmds: ['kubectl -n workshop get pods -l app=quotes', 'kubectl -n workshop describe pods -l app=quotes'],
+    watch: 'Two quotes pods appear but never start. Click one: the pod panel says why, in the cluster’s own words. The kubelet keeps retrying.',
+  },
+  {
+    chapter: 'Connect', title: 'Add a ConfigMap and a Secret', file: '09-quotes-config.yaml',
+    intro: `<p>Settings go in a <b>ConfigMap</b>. Sensitive values such as passwords go in a <b>Secret</b>: access to Secrets can be restricted separately (RBAC), their values are hidden from <code>kubectl describe</code>, and the cluster can encrypt them on disk.</p>
+      <p>Apply the file. You don’t need to touch quotes: the kubelet retries, finds the values and starts the pods. Then open <b>Cluster’s copy</b>: your <code>stringData</code> became <code>data</code>, base64-encoded. Decode it in a terminal. Base64 is an encoding, not encryption: anyone allowed to read the Secret can read the password.</p>
+      <p><i>This password is fake and sits in git only to keep the lab short. Real secrets stay out of git.</i></p>`,
+    tasks: [
+      { t: 'Apply the ConfigMap and the Secret', ok: (s) => s.configmaps.some((c) => c.name === 'quotes-config') && (s.secrets || []).some((x) => x.name === 'quotes-secret') },
+      { t: 'The quotes pods start by themselves: 2 ready', ok: (s) => (dep(s, 'quotes')?.ready || 0) >= 2 },
+      { t: 'Call quotes yourself (Traffic → quotes): 401, it doesn’t know you', ok: () => !!S.flags.quotes401 },
+    ],
+    notes: [
+      { re: /^kind: ConfigMap/, t: '<b>ConfigMap</b>: values that are fine to read and to commit.' },
+      { re: /^\s+url:/, t: '<b>url</b>: <code>http://quotes</code>. Inside the namespace, cluster DNS resolves a Service by its name.' },
+      { re: /^kind: Secret/, t: '<b>Secret</b>: same idea as a ConfigMap, for sensitive values.' },
+      { re: /^stringData:/, t: '<b>stringData</b>: write the plain value. The API server stores it base64-encoded under <code>data</code>. Compare in Cluster’s copy.' },
+    ],
+    cmds: ["kubectl -n workshop get secret quotes-secret -o yaml", "kubectl -n workshop get secret quotes-secret -o jsonpath='{.data.password}' | base64 -d"],
+    watch: 'The quotes pods go from CreateContainerConfigError to Running without you touching them: the kubelet retried.',
+  },
+  {
+    chapter: 'Connect', title: 'Connect echo to quotes', file: '02-deployment.yaml', fix: uncommentQuotes,
+    intro: `<p>Give echo the three values it needs. In the Deployment, find the commented block under <code>env</code> and uncomment its 6 lines (delete the <code># </code> at the start of each). Then <b>Apply</b>.</p>
+      <p>The new echo pods start with <code>QUOTES_URL</code>, <code>QUOTES_USERNAME</code> and <code>QUOTES_PASSWORD</code> in their environment. A request now goes: you → Service echo → an echo pod → Service quotes → a quotes pod.</p>`,
+    tasks: [
+      { t: 'Uncomment the QUOTES_ lines in the editor', ok: () => bufHas('02-deployment.yaml', /^\s+- name: QUOTES_PASSWORD/m) },
+      { t: 'Apply it: the rollout finishes', ok: (s) => { const d = dep(s); return !!d?.envNames?.includes('QUOTES_PASSWORD') && d.updated === d.replicas && d.ready >= d.replicas; } },
+      { t: 'Send a request to echo: the answer includes a quote', ok: () => !!S.flags.gotQuote },
+    ],
+    notes: [
+      { re: /QUOTES_URL/, t: '<b>QUOTES_URL</b>, from the ConfigMap: where quotes lives.' },
+      { re: /QUOTES_USERNAME/, t: '<b>QUOTES_USERNAME</b>, from the ConfigMap: who echo says it is.' },
+      { re: /QUOTES_PASSWORD/, t: '<b>QUOTES_PASSWORD</b>, from the Secret. echo and quotes read the same Secret, so they agree… as long as both read it at the same time.' },
+    ],
+    watch: 'Each request lights up an echo pod and the quotes pod it called. The answer says which quotes pod sent the quote.',
+  },
+  {
+    chapter: 'Connect', title: 'Change the password', file: '09-quotes-config.yaml',
+    intro: `<p>Passwords get changed (“rotated”). Change <code>password</code> in the Secret, apply, and send a request to echo. Still working?</p>
+      <p>Yes: both services read the password when their container <i>started</i>. Now restart <b>echo</b> only (Workloads → restart). echo now sends the new password, quotes still expects the old one, and echo answers <b>502</b>. Restart <b>quotes</b> as well, and it works again.</p>
+      <p>Secrets mounted as files instead of environment variables do get updated in running pods, after a minute or so, but the app still has to re-read them. Real rotations accept both passwords for a while.</p>`,
+    tasks: [
+      { t: 'Change the password and apply', ok: (s) => { const fp = (s.secrets || []).find((x) => x.name === 'quotes-secret')?.fp?.password; return !!fp && !!S.flags[ORIGINAL_PW] && fp !== S.flags[ORIGINAL_PW]; } },
+      { t: 'Restart echo only: echo answers 502 (quotes said 401)', ok: () => !!S.flags.rotate502 },
+      { t: 'Restart quotes too: the quotes are back', ok: () => !!S.flags.rotateFixed },
+    ],
+    notes: [{ re: /^\s+password:/, t: '<b>password</b>: change the text between the quotes.' }],
+    cmds: ['kubectl -n workshop rollout restart deployment/echo', 'kubectl -n workshop rollout restart deployment/quotes'],
+    watch: 'While echo restarts, some answers have quotes and some are 502: old echo pods still send the old password.',
+  },
+  {
+    chapter: 'Scale', title: 'Experiment with CPU and memory', file: '02-deployment.yaml', unlock: ['resources'],
+    intro: `<p>Each container states the CPU and memory it needs, under <code>resources</code>:</p>
+      <ul><li><b>requests</b>: what the scheduler reserves. A pod only goes on a node where its requests fit.</li>
+      <li><b>limits</b>: the most it may use, enforced by the kernel. Over the <b>CPU</b> limit, a container is slowed down (throttled). Over the <b>memory</b> limit, it is killed (OOMKilled): memory can’t be taken back.</li></ul>
+      <p>Try all three. Each experiment is an edit to the <code>resources</code> block plus Apply, or a request from the Traffic panel:</p>
+      <ol><li><b>CPU</b>: send <code>/work?ms=100</code> (100 ms of CPU) and note <code>tookMs</code>. Set <code>limits.cpu: 100m</code>, apply, and send it again.</li>
+      <li><b>Memory</b>: send <code>/alloc?mb=30</code>, which fits. Then <code>/alloc?mb=200</code>, far past the 128Mi limit. The kernel kills the container, sometimes just after the answer got out.</li>
+      <li><b>Scheduling</b>: set both <code>requests.memory</code> and <code>limits.memory</code> to <code>64Gi</code>, more than any node has, and apply.</li></ol>
+      <p>Finally put the original values back (CPU 100m / 500m, memory 32Mi / 128Mi) and apply, ready for the autoscaling steps.</p>`,
+    tasks: [
+      { t: 'At limits.cpu 100m, /work?ms=100 takes over 500 ms', ok: () => !!S.flags.cpuThrottled },
+      { t: 'A container is OOMKilled, and restarted', ok: (s) => seen('oom', s.pods.some((p) => p.lastReason === 'OOMKilled' || p.status === 'OOMKilled')) },
+      { t: 'A pod can’t be scheduled: it stays Pending', ok: (s) => seen('unsched', s.pods.some((p) => p.status === 'Unschedulable')) },
+      { t: 'Back to the original values: all pods ready', ok: (s) => { const d = dep(s); const r = d?.res; return !!r && r.cpuReqM === 100 && r.cpuLimM === 500 && Math.round(r.memReqMi) === 32 && Math.round(r.memLimMi) === 128 && d.updated === d.replicas && d.ready >= d.replicas; } },
+    ],
+    notes: [
+      { re: /^\s+requests:/, t: '<b>requests</b>: reserved for the pod on its node. Too big, and no node can take it.' },
+      { re: /^\s+limits:/, t: '<b>limits</b>: the ceiling. <code>cpu: 500m</code> is half a CPU, so a 100 ms job takes at least 200 ms. At <code>100m</code> it takes a full second.' },
+      { re: /^\s+memory: 128Mi/, t: '<b>limits.memory</b>: go over it and the kernel kills the container. echo uses 50–90 MB on its own.' },
+    ],
+    cmds: ['kubectl -n workshop top pods', 'kubectl -n workshop describe pod <pod-name>    # Last State: Terminated, Reason: OOMKilled', 'kubectl -n workshop get events --field-selector reason=FailedScheduling'],
+    watch: 'Each pod shows two bars against its limits: CPU on top, memory below. An OOMKilled pod keeps its name and its restart counter goes up. A pod that fits no node waits above the nodes, and the old pods keep serving meanwhile (maxUnavailable: 0).',
   },
   {
     chapter: 'Scale', title: 'Define an SLO', file: '07-slo.yaml', unlock: ['slo'],
@@ -335,8 +449,12 @@ function renderStepCard(full = false) {
     $('#step-watch').innerHTML = st.watch ? `<b>Watch:</b> ${esc(st.watch)}` : '';
     $('#btn-prev').disabled = S.step === 0;
     $('#btn-next').hidden = S.step === STEPS.length - 1;
-    $('#btn-solution').hidden = !st.solution;
+    $('#btn-solution').hidden = !st.solution && !st.fix;
+    $('#step-cmds').innerHTML = st.cmds
+      ? `<div class="cmds-h">In your terminal, from the repo folder</div>${st.cmds.map((c) => `<div class="cmd-line"><code>${esc(c)}</code><button class="copy" data-copy="${esc(c)}" title="Copy to clipboard">copy</button></div>`).join('')}`
+      : '';
   }
+  renderApplyBar();
   $('#step-tasks').innerHTML = st.tasks.map((t, i) => {
     const ok = s && taskOk(t, s);
     const box = t.manual
@@ -352,6 +470,13 @@ function renderStepCard(full = false) {
 $('#step-tasks').addEventListener('change', (e) => {
   const m = e.target.dataset.manual;
   if (m) { flag('manual.' + m, e.target.checked); renderStepCard(); renderStepper(); }
+});
+$('#step-cmds').addEventListener('click', async (e) => {
+  const b = e.target.closest('[data-copy]');
+  if (!b) return;
+  try { await navigator.clipboard.writeText(b.dataset.copy); b.textContent = 'copied'; }
+  catch { b.textContent = 'select it'; }
+  setTimeout(() => (b.textContent = 'copy'), 1500);
 });
 $('#btn-prev').addEventListener('click', () => goStep(S.step - 1));
 $('#btn-next').addEventListener('click', () => goStep(S.step + 1));
@@ -392,8 +517,19 @@ function openFile(file) {
   $('#yaml').value = S.buf[file] ?? S.templates[file] ?? '';
   $('#yaml').scrollTop = 0;
   $('#file-select').value = file;
-  $('#apply-hint').textContent = `kubectl apply -f manifests/${file}`;
+  renderApplyBar();
   renderEditorDecor();
+}
+// Step 1 is done from a terminal, so the page hides its own Apply button there.
+// The simulator has no real API for kubectl to talk to, so it keeps the button.
+function renderApplyBar() {
+  const st = STEPS[S.step];
+  const termOnly = !!st.terminalOnly && S.file === st.file;
+  const mock = !!S.state?.cluster?.mock;
+  $('#btn-apply').hidden = $('#btn-delete').hidden = termOnly && !mock;
+  $('#apply-hint').innerHTML = !termOnly ? esc(`kubectl apply -f manifests/${S.file}`)
+    : mock ? 'Simulator: there is no real cluster for kubectl here, so press Apply instead. For the label, add <code>labels: { owner: you }</code> under <code>metadata</code>.'
+    : 'Run this one from your terminal (see the commands above). The Apply button is back from step 2.';
 }
 function onEdit() {
   S.buf[S.file] = $('#yaml').value;
@@ -556,7 +692,14 @@ $('#btn-revert').addEventListener('click', () => {
   toast(`Reverted ${S.file} to the original`);
 });
 $('#btn-solution').addEventListener('click', () => {
-  const sol = STEPS[S.step].solution;
+  const st = STEPS[S.step];
+  if (st.fix) {
+    if (S.file !== st.file) openFile(st.file);
+    $('#yaml').value = st.fix($('#yaml').value);
+    onEdit();
+    return toast('Done. The changed lines are marked in the margin. Press Apply.');
+  }
+  const sol = st.solution;
   if (!sol || !S.templates[sol]) return;
   $('#yaml').value = S.templates[sol];
   onEdit();
@@ -571,6 +714,7 @@ async function applyYaml(del) {
     const ok = res.every((r) => r.ok);
     if (ok && !del) S.applied[S.file] = yaml;
     if (ok && del) delete S.applied[S.file];
+    if (del) res.forEach((r) => S.myDeletes.set(r.ref, Date.now()));
     store.set('applied', S.applied);
     activity(cmd, res.map((r) => `${r.ref.toLowerCase()} ${r.ok ? (del ? 'deleted' : 'configured') : '✗ ' + r.msg}`).join('\n'), ok);
     toast(ok ? `${del ? 'Deleted' : 'Applied'} ${res.map((r) => r.ref).join(', ')}` : res.find((r) => !r.ok).msg, !ok);
@@ -619,11 +763,11 @@ $('#live-view').addEventListener('scroll', syncLiveScroll);
 // ======================================================================
 // Activity, toast, polling
 // ======================================================================
-function activity(cmd, result, ok = true) {
+function activity(cmd, result, ok = true, extra = '') {
   const box = $('#activity');
   if (box.querySelector('.muted')) box.innerHTML = '';
   const el = document.createElement('div');
-  el.className = `a ${ok ? 'ok' : 'err'}`;
+  el.className = `a ${ok ? 'ok' : 'err'} ${extra}`;
   el.innerHTML = `<div class="cmd">${esc(cmd)}</div>${result ? `<div class="res">${esc(result)}</div>` : ''}`;
   box.prepend(el);
   while (box.children.length > 40) box.lastChild.remove();
@@ -660,6 +804,9 @@ function render() {
   const l = s.load;
   if (l && l.done > 100) { flag('loadRan'); if (l.opts.keepAlive) flag('keepAliveRan'); }
   trackSlo(s);
+  noticeChanges(s);
+  const sec = (s.secrets || []).find((x) => x.name === 'quotes-secret');
+  if (sec?.fp?.password && !S.flags[ORIGINAL_PW]) flag(ORIGINAL_PW, sec.fp.password);
   renderHeader(s);
   renderTopology(s);
   if (has('workloads')) renderWorkloads(s);
@@ -671,6 +818,37 @@ function render() {
   renderStepCard();
   renderStepper();
   if (S.drawerPod) renderDrawer();
+  renderApplyBar();
+}
+
+// The page polls the API every second. Anything that changed since the last poll and
+// wasn't done by this page (managedFields tell us who) is logged as an outside change.
+function noticeChanges(s) {
+  const now = new Map((s.changes || []).map((c) => [c.ref, c]));
+  const prev = S.watchPrev;
+  S.watchPrev = now;
+  if (!prev || Date.now() < (S.ignoreTicksUntil || 0)) return;
+  const mine = (c) => c.manager === 'k8s-playground';
+  for (const [ref, c] of now) {
+    if (mine(c)) continue;
+    const p = prev.get(ref);
+    if (!p) external(`${ref} created by ${c.by}`);
+    else if (p.at !== c.at || p.manager !== c.manager) external(`${ref} changed by ${c.by}`);
+  }
+  const nsRef = `Namespace/${S.ns}`;
+  for (const ref of prev.keys()) {
+    if (now.has(ref) || Date.now() - (S.myDeletes.get(ref) || 0) < 15000) continue;
+    if (ref !== nsRef && s.namespacePhase !== 'Active') continue; // the namespace is going; its contents go with it
+    external(`${ref} deleted`);
+  }
+}
+function external(what) {
+  activity(`👀 ${what}`, 'Seen through the Kubernetes API. This page didn’t do it.', true, 'ext');
+  toast(`Cluster changed outside this page: ${what}`);
+  const topo = $('.topo-card');
+  topo.classList.remove('ext-flash');
+  void topo.offsetWidth;
+  topo.classList.add('ext-flash');
 }
 
 function renderHeader(s) {
@@ -746,13 +924,13 @@ function renderTopology(s) {
   for (const p of s.pods) {
     seen.add(p.name);
     let el = S.podEls.get(p.name);
-    const parent = nodesEl.querySelector(`[data-node="${CSS.escape(p.node || '')}"] .pods`) || nodesEl.querySelector('.node .pods');
+    const parent = p.node ? nodesEl.querySelector(`[data-node="${CSS.escape(p.node)}"] .pods`) || nodesEl.querySelector('.node .pods') : $('#unsched .pods');
     if (!parent) continue;
     if (!el) {
       el = document.createElement('div');
       el.className = 'pod';
       el.dataset.pod = p.name;
-      el.innerHTML = `<div class="pn"><i class="dot"></i><span class="nm"></span></div><div class="pm"><span class="st"></span><span class="ip"></span></div><div class="cpu"><i></i><b></b></div><span class="hits"></span>`;
+      el.innerHTML = `<div class="pn"><i class="dot"></i><span class="nm"></span></div><div class="pm"><span class="st"></span><span class="ip"></span></div><div class="cpu"><i></i><b></b></div><div class="mem" hidden><i></i></div><span class="hits"></span>`;
       S.podEls.set(p.name, el);
     }
     if (el.parentElement !== parent) parent.appendChild(el);
@@ -760,7 +938,7 @@ function renderTopology(s) {
     el.style.setProperty('--c', p.color || '#4f7cff');
     el.querySelector('.nm').textContent = short(p.name, p.deployment);
     el.title = `${p.name}\n${p.image || ''}\nversion ${p.version || '?'}\nclick for details`;
-    el.querySelector('.st').textContent = `${p.status}${p.restarts ? ` ↻${p.restarts}` : ''}${p.version ? ` · ${p.version}` : ''}`;
+    el.querySelector('.st').textContent = `${p.status}${p.restarts ? ` ↻${p.restarts}` : ''}${p.lastReason === 'OOMKilled' && p.status !== 'OOMKilled' ? ' (OOM)' : ''}${p.version ? ` · ${p.version}` : ''}`;
     el.querySelector('.ip').textContent = p.ip || '';
     const lim = p.cpuLimM || p.cpuReqM * 2 || 1000;
     const cpu = p.usage?.cpuM ?? 0;
@@ -769,16 +947,29 @@ function renderTopology(s) {
     bar.style.background = p.cpuReqM && cpu > p.cpuReqM ? 'var(--warn)' : 'var(--ok)';
     el.querySelector('.cpu b').style.left = p.cpuReqM ? `${(p.cpuReqM / lim) * 100}%` : '-10px';
     el.querySelector('.cpu').title = p.usage ? `CPU ${Math.round(cpu)}m (request ${p.cpuReqM}m, limit ${p.cpuLimM}m) · mem ${Math.round(p.usage.memMi)}Mi` : 'no metrics';
+    const memEl = el.querySelector('.mem');
+    memEl.hidden = !has('resources');
+    if (!memEl.hidden) {
+      const mem = p.usage?.memMi ?? 0, mlim = p.memLimMi || 512;
+      const frac = Math.min(1, mem / mlim);
+      memEl.querySelector('i').style.width = `${frac * 100}%`;
+      memEl.querySelector('i').style.background = frac > 0.8 ? 'var(--bad)' : frac > 0.6 ? 'var(--warn)' : 'var(--info)';
+      memEl.title = p.usage ? `memory ${Math.round(mem)}Mi of a ${p.memLimMi ? Math.round(p.memLimMi) + 'Mi limit' : 'no limit'} (request ${Math.round(p.memReqMi || 0)}Mi)` : 'no metrics';
+    }
     el.querySelector('.hits').textContent = hits[p.name] ? `${hits[p.name]} req` : '';
   }
   for (const [name, el] of S.podEls) if (!seen.has(name)) { el.remove(); S.podEls.delete(name); }
   nodesEl.querySelectorAll('.node').forEach((n) => (n.querySelector('.empty-node').style.display = n.querySelector('.pod') ? 'none' : ''));
+  $('#unsched').hidden = !$('#unsched .pod');
 
   let empty = $('#topo .topo-empty');
   let msg = '';
   if (s.namespacePhase === 'Terminating') msg = `Namespace <code>${esc(S.ns)}</code> is being deleted. Wait until this message disappears before applying it again.`;
   else if (!s.namespaces.includes(S.ns)) msg = `These are your cluster’s nodes. Namespace <code>${esc(S.ns)}</code> doesn’t exist yet.`;
-  else if (!s.pods.length && !s.services.length) msg = `Namespace <code>${esc(S.ns)}</code> exists and is empty.`;
+  else if (!s.pods.length && !s.services.length) {
+    const by = (s.changes || []).find((c) => c.ref === `Namespace/${S.ns}`);
+    msg = `Namespace <code>${esc(S.ns)}</code> exists and is empty.${by && by.manager !== 'k8s-playground' ? ` Last changed by <b>${esc(by.by)}</b>, not by this page: it only watches the API.` : ''}`;
+  }
   if (msg) {
     if (!empty) { empty = document.createElement('div'); empty.className = 'topo-empty'; $('#topo').appendChild(empty); }
     empty.innerHTML = msg;
@@ -851,7 +1042,10 @@ function renderDrawer() {
       <dt>version</dt><dd>${esc(p.version || '—')}</dd>
       <dt>owner</dt><dd>${esc(p.replicaset ? `ReplicaSet/${p.replicaset}` : '— (bare pod)')}</dd>
       <dt>restarts</dt><dd>${p.restarts}</dd>
-      <dt>cpu</dt><dd>${p.usage ? `${Math.round(p.usage.cpuM)}m used / ${p.cpuReqM}m requested / ${p.cpuLimM}m limit` : 'no metrics'}</dd>
+      ${p.message ? `<dt>why</dt><dd class="why">${esc(p.message)}</dd>` : ''}
+      ${p.lastReason ? `<dt>last exit</dt><dd>${esc(p.lastReason)}${p.lastExitCode != null ? ` (exit code ${p.lastExitCode})` : ''}${p.lastReason === 'OOMKilled' ? ': it used more memory than its limit' : ''}</dd>` : ''}
+      <dt>cpu</dt><dd>${p.usage ? `${Math.round(p.usage.cpuM)}m used / ` : ''}${p.cpuReqM}m requested / ${p.cpuLimM || '—'}m limit</dd>
+      <dt>memory</dt><dd>${p.usage ? `${Math.round(p.usage.memMi)}Mi used / ` : ''}${Math.round(p.memReqMi || 0)}Mi requested / ${p.memLimMi ? Math.round(p.memLimMi) + 'Mi' : 'no'} limit</dd>
       <dt>labels</dt><dd class="tags">${labels}</dd>
     </dl>
     ${has('poddelete') ? `<div class="row gap"><button class="btn danger" id="d-del">Delete pod</button><button class="btn ghost" id="d-logs">Refresh logs</button></div>` : `<div class="row gap"><button class="btn ghost" id="d-logs">Refresh logs</button></div>`}
@@ -891,11 +1085,13 @@ function renderWorkloads(s) {
         ${has('restart') ? `<button class="btn small ghost" data-restart="${esc(d.name)}" title="kubectl rollout restart">restart</button>` : ''}
       </div>
       <div class="rs-list">${rss.map((r, i) => `<div class="${i === 0 ? 'cur' : ''}"><span class="swatch" style="background:${esc(r.color || '#4f7cff')}"></span> ReplicaSet ${esc(r.name)} · rev ${esc(r.revision)} · ${r.ready}/${r.replicas} ready${i === 0 ? '' : ' (old)'}</div>`).join('')}</div>
+      ${has('resources') && d.res ? `<div class="muted small mono">resources · cpu ${d.res.cpuReqM}m request / ${d.res.cpuLimM || '—'}m limit · memory ${Math.round(d.res.memReqMi)}Mi request / ${d.res.memLimMi ? Math.round(d.res.memLimMi) + 'Mi' : '—'} limit</div>` : ''}
       ${hpa ? `<div class="muted small">⚡ the HPA <b>${esc(hpa.name)}</b> now sets replicas (${hpa.min}–${hpa.max})</div>` : ''}
     </div>`;
   });
   const extras = [];
   if (s.configmaps.length) extras.push(`<div class="tags"><span class="muted small">ConfigMaps:</span>${s.configmaps.map((c) => `<span class="tag" title="${esc(JSON.stringify(c.data, null, 1))}">${esc(c.name)}</span>`).join('')}</div>`);
+  if (s.secrets?.length) extras.push(`<div class="tags"><span class="muted small">Secrets:</span>${s.secrets.map((x) => `<span class="tag" title="keys: ${esc(x.keys.join(', '))} (values not shown)">🔒 ${esc(x.name)}</span>`).join('')}</div>`);
   if (s.netpols.length) extras.push(`<div class="tags"><span class="muted small">NetworkPolicies:</span>${s.netpols.map((n) => `<span class="tag">${esc(n.name)}</span>`).join('')}</div>`);
   const bare = s.pods.filter((p) => !p.replicaset);
   if (bare.length) extras.push(`<div class="tags"><span class="muted small">Bare pods (nobody recreates these):</span>${bare.map((p) => `<span class="tag">${esc(p.name)}</span>`).join('')}</div>`);
@@ -921,7 +1117,8 @@ function renderPresets() {
   const ps = ['/'];
   if (has('load')) ps.push('/work?ms=100');
   if (has('chaos')) ps.push('/toggle-ready', '/crash');
-  const titles = { '/toggle-ready': 'Flip readiness on whichever pod answers', '/crash': 'Crash whichever pod answers', '/work?ms=100': 'Burn 100 ms of CPU, then answer' };
+  if (has('resources')) ps.push('/alloc?mb=30', '/alloc?mb=200');
+  const titles = { '/toggle-ready': 'Flip readiness on whichever pod answers', '/crash': 'Crash whichever pod answers', '/work?ms=100': 'Burn 100 ms of CPU, then answer', '/alloc?mb=30': 'Hold 30 MB of memory for 15 s', '/alloc?mb=200': 'Hold 200 MB of memory for 15 s: past the 128Mi limit' };
   $('#presets').innerHTML = ps.map((p) => `<button data-p="${p}" title="${titles[p] || ''}">${p}</button>`).join('');
 }
 $('#presets').addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) $('#path').value = b.dataset.p; });
@@ -966,14 +1163,27 @@ $('#btn-send').addEventListener('click', async () => {
       flag('answeredBy', [...seen].slice(-20));
       if (r.body?.message != null && t.path === '/') flag('lastMessage', r.body.message);
     }
-    $('#single-status').textContent = `${r.status || 'ERR'} · ${Math.round(r.ms)} ms${r.pod ? ' · answered by ' + short(r.pod, 'echo') : ''}`;
+    trackResponse(t, r);
+    $('#single-status').textContent = `${r.status || 'ERR'} · ${Math.round(r.ms)} ms${r.pod ? ' · answered by ' + r.pod : ''}${r.upstream ? ' → ' + r.upstream : ''}`;
     $('#response').textContent = r.ok ? JSON.stringify(r.body, null, 2) : r.error || (typeof r.body === 'string' ? r.body : JSON.stringify(r.body, null, 2));
-    activity(curlFor(t), r.ok ? `200 OK from ${r.pod}` : `${r.status} ${r.error || ''}`, r.ok);
+    activity(curlFor(t), r.ok ? `200 OK from ${r.pod}${r.upstream ? ` (quote from ${r.upstream})` : ''}` : `${r.status} ${r.error || (typeof r.body === 'object' && r.body?.error) || ''}`, r.ok);
     refresh();
   } catch (e) {
     $('#single-status').textContent = e.message;
   }
 });
+
+function trackResponse(t, r) {
+  const b = r.body && typeof r.body === 'object' ? r.body : {};
+  if (t.service === 'quotes' && r.status === 401) flag('quotes401');
+  if (r.ok && b.quote) { flag('gotQuote'); if (S.flags.rotate502) flag('rotateFixed'); }
+  if (r.status === 502 && /401/.test(b.error || '')) {
+    const fp = (S.state?.secrets || []).find((x) => x.name === 'quotes-secret')?.fp?.password;
+    if (S.flags[ORIGINAL_PW] && fp && fp !== S.flags[ORIGINAL_PW]) flag('rotate502');
+  }
+  const lim = dep(S.state || { deployments: [] })?.res?.cpuLimM || 1000;
+  if (r.ok && t.path.startsWith('/work') && (b.tookMs ?? r.ms) > 500 && lim <= 200) flag('cpuThrottled');
+}
 
 $('#btn-slo-preset').addEventListener('click', () => {
   $('#svc-select').value = S.selectedSvc = S.state?.slo?.cfg?.service || 'echo';
@@ -1233,7 +1443,7 @@ $('#btn-reset').addEventListener('click', async () => {
     $('#activity').innerHTML = '';
     activity(`kubectl delete namespace ${S.ns}`, r.deleted ? `namespace "${S.ns}" deleted` : `namespace "${S.ns}" did not exist`);
     // a status poll already in flight still describes the old namespace: don't let it re-tick steps
-    Object.assign(S, { buf: {}, applied: {}, flags: {}, runs: [], maxStep: 0, hpaHistory: [], drawerPod: null, ignoreTicksUntil: Date.now() + 4000 });
+    Object.assign(S, { buf: {}, applied: {}, flags: {}, runs: [], maxStep: 0, hpaHistory: [], drawerPod: null, ignoreTicksUntil: Date.now() + 4000, watchPrev: null });
     ['buf', 'applied', 'flags', 'seenFeatures', 'runs'].forEach((k) => store.set(k, ['seenFeatures', 'runs'].includes(k) ? [] : {}));
     seenFeatures.clear();
     store.set('maxStep', 0);

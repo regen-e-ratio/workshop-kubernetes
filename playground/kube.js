@@ -132,7 +132,7 @@ class Kube {
   }
 
   scale(ns, name, replicas) {
-    return this.request('PATCH', `/apis/apps/v1/namespaces/${ns}/deployments/${name}/scale`, {
+    return this.request('PATCH', `/apis/apps/v1/namespaces/${ns}/deployments/${name}/scale?fieldManager=k8s-playground`, {
       body: { spec: { replicas } },
       contentType: 'application/merge-patch+json',
     });
@@ -140,7 +140,7 @@ class Kube {
 
   restart(ns, name) {
     // exactly what `kubectl rollout restart` does: bump a pod-template annotation
-    return this.request('PATCH', `/apis/apps/v1/namespaces/${ns}/deployments/${name}`, {
+    return this.request('PATCH', `/apis/apps/v1/namespaces/${ns}/deployments/${name}?fieldManager=k8s-playground`, {
       body: { spec: { template: { metadata: { annotations: { 'kubectl.kubernetes.io/restartedAt': new Date().toISOString() } } } } },
       contentType: 'application/merge-patch+json',
     });
