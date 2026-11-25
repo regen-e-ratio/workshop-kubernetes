@@ -2,15 +2,11 @@
 #   "95% of requests are answered within 500 ms, and at most 1% fail,
 #    measured over a rolling 30-second window."
 # The playground reads this ConfigMap and judges every load test against it.
-# (Real SLO tools such as Sloth, Pyrra or the OpenSLO spec use YAML like this too,
-#  usually as a custom resource, evaluated over Prometheus metrics.)
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: echo-slo
   namespace: workshop
-  labels:
-    playground/slo: "true"
 data:
   service: echo                 # which Service the promise is about
   latencyPercentile: "95"       # look at the 95th percentile (p95)...

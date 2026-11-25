@@ -1,9 +1,5 @@
-# How to talk to quotes, split by how sensitive each value is.
-#   ConfigMap: ordinary settings. Fine to read, fine to commit to git.
-#   Secret:    sensitive values. Only people and apps allowed by RBAC may read it,
-#              but it is stored base64-ENCODED, not encrypted. Anyone who can read it can decode it.
-# This password is fake and lives in git to keep the lab simple. Real teams keep real
-# secrets out of git (Sealed Secrets, External Secrets + a vault, SOPS...).
+# How to talk to quotes: ordinary settings in a ConfigMap, the password in a Secret.
+# A Secret is stored base64-encoded, NOT encrypted. This password is fake; real ones never go in git.
 apiVersion: v1
 kind: ConfigMap
 metadata:

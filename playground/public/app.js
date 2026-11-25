@@ -66,25 +66,23 @@ const ORIGINAL_PW = 'pwFp0';
 const STEPS = [
   {
     chapter: 'Set up', title: 'Create a namespace with kubectl', file: '00-namespace.yaml', unlock: ['nodes'], terminalOnly: true,
-    intro: `<p>A namespace is a named area inside the cluster. Everything you create today goes in <code>workshop</code>. The file below is about the smallest Kubernetes object there is: an <code>apiVersion</code>, a <code>kind</code> and a <code>name</code>.</p>
-      <p>Day to day you change a cluster with <b>kubectl</b>, the command-line client. This page is only a playground on top of the same Kubernetes API: it reads the cluster every second and shows what it finds. So create this first object from a terminal, in the repo folder, and watch the page notice.</p>
-      <p>Then add a label from the terminal too (put your name after <code>owner=</code>), and look for it in <b>Cluster’s copy</b>.</p>`,
-    cmds: ['kubectl apply -f manifests/00-namespace.yaml', 'kubectl get namespaces', 'kubectl label namespace workshop owner=your-name', 'kubectl get namespace workshop --show-labels'],
+    intro: `<p>A <b>namespace</b> is a named area inside the cluster. Everything you create today goes in <code>workshop</code>.</p>
+      <p>You normally change a cluster with <b>kubectl</b>. This page talks to the same Kubernetes API and shows what it sees. So create this first object from a terminal, in the repo folder, and watch the page notice. Then add a label and find it in <b>Cluster’s copy</b>.</p>`,
+    cmds: ['kubectl apply -f manifests/00-namespace.yaml', 'kubectl get namespaces', 'kubectl label namespace workshop owner=your-name'],
     tasks: [
       { t: 'kubectl apply: the page sees the new namespace', ok: (s) => s.namespaces.includes(NS) },
       { t: 'kubectl label: the label shows up here', ok: (s) => 'owner' in (s.namespaceLabels || {}) },
     ],
     notes: [
-      { re: /^apiVersion:/, t: '<b>apiVersion + kind</b> tell the API server which type of object this is and which schema to check it against.' },
-      { re: /^kind:/, t: '<b>kind: Namespace</b>. Every Kubernetes object has a kind: Pod, Deployment, Service…' },
-      { re: /^\s+name:/, t: '<b>metadata.name</b> is how you, kubectl and other objects refer to it.' },
+      { re: /^kind:/, t: '<b>kind</b>: the type of object. Every Kubernetes object has one: Namespace, Pod, Deployment, Service…' },
+      { re: /^\s+name:/, t: '<b>metadata.name</b>: how you and other objects refer to it.' },
     ],
-    watch: 'On the right: your cluster’s 3 nodes. Nothing runs on them yet. The Activity panel logs every change this page sees that it didn’t make itself.',
+    watch: 'On the right: your cluster’s 3 nodes, still empty. Changes made outside this page show up in Activity, marked 👀.',
   },
   {
     chapter: 'Set up', title: 'Add configuration', file: '01-configmap.yaml', unlock: ['configmaps'],
     intro: `<p>A <b>ConfigMap</b> keeps configuration outside the container image, so one image can run with different settings in dev, staging and production.</p>
-      <p>From here on you can use either tool. The <b>Apply</b> button makes the same API call as <code>kubectl apply</code>, and the Activity panel shows the kubectl command for everything you do on this page. Anything you do with kubectl shows up here too.</p>`,
+      <p>From now on you can press <b>Apply</b> here: it makes the same API call as <code>kubectl apply</code>.</p>`,
     tasks: [{ t: 'Apply the ConfigMap', ok: (s) => s.configmaps.some((c) => c.name === 'echo-config') }],
     notes: [
       { re: /^\s+namespace:/, t: '<b>metadata.namespace</b> puts the object in your namespace.' },
@@ -95,23 +93,20 @@ const STEPS = [
   {
     chapter: 'Deploy', title: 'Deploy the echo app', file: '02-deployment.yaml', unlock: ['pods', 'workloads', 'events'],
     intro: `<p>A <b>Deployment</b> says “I want 3 copies of this container running”. Kubernetes turns it into a <b>ReplicaSet</b>, which creates 3 <b>Pods</b>. The scheduler picks a node for each one, and the kubelet on that node starts it.</p>
-      <p>This file is longer. Use the numbered notes below the editor to walk through it.</p>`,
+      <p>This file is longer. The numbered notes below the editor walk you through it.</p>`,
     tasks: [
       { t: 'Apply the Deployment', ok: (s) => !!dep(s) },
       { t: 'All 3 pods are ready (green)', ok: (s) => (dep(s)?.ready || 0) >= 3 },
     ],
     notes: [
       { re: /^\s+replicas:/, t: '<b>replicas</b>: how many pods should exist. It’s a number, not an action. Kubernetes keeps making it true.' },
-      { re: /^\s+matchLabels:/, t: '<b>selector</b>: which pods this Deployment owns: all pods labelled <code>app: echo</code>.' },
-      { re: /^\s+labels:/, nth: 1, t: '<b>template labels</b>: every pod gets these. They must match the selector above.' },
-      { re: /^\s+image:/, t: '<b>image</b>: the container to run. <code>imagePullPolicy: IfNotPresent</code> uses the copy already loaded on the nodes.' },
+      { re: /^\s+matchLabels:/, t: '<b>selector</b>: this Deployment owns the pods labelled <code>app: echo</code>. The pod template below gives every pod that label.' },
+      { re: /^\s+image:/, t: '<b>image</b>: the container to run.' },
       { re: /configMapKeyRef:/, t: '<b>configMapKeyRef</b>: <code>MESSAGE</code> comes from the ConfigMap you just created.' },
-      { re: /fieldRef:/, t: '<b>fieldRef</b> (Downward API): the pod learns its own name, node and IP. That is how a response tells you which pod answered.' },
-      { re: /^\s+requests:/, t: '<b>resources.requests</b>: CPU and memory the scheduler reserves on a node. Autoscaling percentages are measured against it.' },
       { re: /readinessProbe:/, t: '<b>readinessProbe</b>: until <code>/readyz</code> answers, the pod gets no traffic.' },
       { re: /livenessProbe:/, t: '<b>livenessProbe</b>: if <code>/healthz</code> stops answering, the container is restarted.' },
     ],
-    watch: 'Pods appear on the worker nodes: Pending → ContainerCreating → Running, then green once the readiness probe passes. The Events panel narrates it.',
+    watch: 'Pods appear on the worker nodes: Pending → ContainerCreating → Running, then green once the readiness probe passes.',
   },
   {
     chapter: 'Deploy', title: 'Expose it with a Service', file: '03-service.yaml', unlock: ['services'],
@@ -181,13 +176,9 @@ const STEPS = [
   },
   {
     chapter: 'Operate', title: 'Load-balancing under load', unlock: ['load'],
-    intro: `<p>Start a load test on path <code>/</code> and look at how the requests spread over the pods.</p>
-      <p>Then tick <b>reuse connections</b> and run it again. Why does it get lumpy? kube-proxy balances <i>connections</i>, not requests.</p>`,
-    tasks: [
-      { t: 'Run a load test', ok: (s) => (s.load?.done || 0) > 100 || !!S.flags.loadRan },
-      { t: 'Run it again with keep-alive', ok: (s) => (s.load?.opts?.keepAlive && s.load.done > 100) || !!S.flags.keepAliveRan },
-    ],
-    watch: 'The bars show requests answered per pod.',
+    intro: `<p>In Traffic, press <b>Start load</b> on path <code>/</code>: many requests in parallel. Watch how the Service spreads them over the pods.</p>`,
+    tasks: [{ t: 'Run a load test', ok: (s) => (s.load?.done || 0) > 100 || !!S.flags.loadRan }],
+    watch: 'The bars show how many requests each pod answered: roughly the same for all.',
   },
   {
     chapter: 'Release', title: 'Change the configuration', file: '01-configmap.yaml', unlock: ['restart'],
@@ -231,27 +222,25 @@ const STEPS = [
       { re: /secretKeyRef:/, t: '<b>secretKeyRef</b>: the same, from a Secret. Inside the container it is just an environment variable.' },
       { re: /^kind: Service/, t: '<b>Service quotes</b>: gives the quotes pods the DNS name <code>quotes</code>. That is the name echo will call.' },
     ],
-    cmds: ['kubectl -n workshop get pods -l app=quotes', 'kubectl -n workshop describe pods -l app=quotes'],
-    watch: 'Two quotes pods appear but never start. Click one: the pod panel says why, in the cluster’s own words. The kubelet keeps retrying.',
+    cmds: ['kubectl -n workshop describe pods -l app=quotes'],
+    watch: 'Two quotes pods appear but never start. Click one to see why.',
   },
   {
     chapter: 'Connect', title: 'Add a ConfigMap and a Secret', file: '09-quotes-config.yaml',
-    intro: `<p>Settings go in a <b>ConfigMap</b>. Sensitive values such as passwords go in a <b>Secret</b>: access to Secrets can be restricted separately (RBAC), their values are hidden from <code>kubectl describe</code>, and the cluster can encrypt them on disk.</p>
-      <p>Apply the file. You don’t need to touch quotes: the kubelet retries, finds the values and starts the pods. Then open <b>Cluster’s copy</b>: your <code>stringData</code> became <code>data</code>, base64-encoded. Decode it in a terminal. Base64 is an encoding, not encryption: anyone allowed to read the Secret can read the password.</p>
-      <p><i>This password is fake and sits in git only to keep the lab short. Real secrets stay out of git.</i></p>`,
+    intro: `<p>Settings go in a <b>ConfigMap</b>. Passwords and other sensitive values go in a <b>Secret</b>, which Kubernetes can protect more strictly.</p>
+      <p>Apply the file: the quotes pods start by themselves. Then open <b>Cluster’s copy</b>: the password is stored base64-encoded. Decode it in a terminal. Base64 is not encryption.</p>
+      <p><i>This password is fake. Real secrets never go in git.</i></p>`,
     tasks: [
       { t: 'Apply the ConfigMap and the Secret', ok: (s) => s.configmaps.some((c) => c.name === 'quotes-config') && (s.secrets || []).some((x) => x.name === 'quotes-secret') },
       { t: 'The quotes pods start by themselves: 2 ready', ok: (s) => (dep(s, 'quotes')?.ready || 0) >= 2 },
       { t: 'Call quotes yourself (Traffic → quotes): 401, it doesn’t know you', ok: () => !!S.flags.quotes401 },
     ],
     notes: [
-      { re: /^kind: ConfigMap/, t: '<b>ConfigMap</b>: values that are fine to read and to commit.' },
-      { re: /^\s+url:/, t: '<b>url</b>: <code>http://quotes</code>. Inside the namespace, cluster DNS resolves a Service by its name.' },
-      { re: /^kind: Secret/, t: '<b>Secret</b>: same idea as a ConfigMap, for sensitive values.' },
-      { re: /^stringData:/, t: '<b>stringData</b>: write the plain value. The API server stores it base64-encoded under <code>data</code>. Compare in Cluster’s copy.' },
+      { re: /^\s+url:/, t: '<b>url</b>: <code>http://quotes</code>. Inside the namespace, a Service’s name is enough.' },
+      { re: /^stringData:/, t: '<b>stringData</b>: you write plain text; the cluster stores it base64-encoded under <code>data</code>.' },
     ],
-    cmds: ["kubectl -n workshop get secret quotes-secret -o yaml", "kubectl -n workshop get secret quotes-secret -o jsonpath='{.data.password}' | base64 -d"],
-    watch: 'The quotes pods go from CreateContainerConfigError to Running without you touching them: the kubelet retried.',
+    cmds: ["kubectl -n workshop get secret quotes-secret -o jsonpath='{.data.password}' | base64 -d"],
+    watch: 'The quotes pods go from CreateContainerConfigError to Running without you touching them.',
   },
   {
     chapter: 'Connect', title: 'Connect echo to quotes', file: '02-deployment.yaml', fix: uncommentQuotes,
@@ -272,16 +261,14 @@ const STEPS = [
   {
     chapter: 'Connect', title: 'Change the password', file: '09-quotes-config.yaml',
     intro: `<p>Passwords get changed (“rotated”). Change <code>password</code> in the Secret, apply, and send a request to echo. Still working?</p>
-      <p>Yes: both services read the password when their container <i>started</i>. Now restart <b>echo</b> only (Workloads → restart). echo now sends the new password, quotes still expects the old one, and echo answers <b>502</b>. Restart <b>quotes</b> as well, and it works again.</p>
-      <p>Secrets mounted as files instead of environment variables do get updated in running pods, after a minute or so, but the app still has to re-read them. Real rotations accept both passwords for a while.</p>`,
+      <p>Yes: both services read the password when their container <i>started</i>. Now restart <b>echo</b> only (Workloads → restart). echo now sends the new password, quotes still expects the old one, and echo answers <b>502</b>. Restart <b>quotes</b> as well, and it works again.</p>`,
     tasks: [
       { t: 'Change the password and apply', ok: (s) => { const fp = (s.secrets || []).find((x) => x.name === 'quotes-secret')?.fp?.password; return !!fp && !!S.flags[ORIGINAL_PW] && fp !== S.flags[ORIGINAL_PW]; } },
       { t: 'Restart echo only: echo answers 502 (quotes said 401)', ok: () => !!S.flags.rotate502 },
       { t: 'Restart quotes too: the quotes are back', ok: () => !!S.flags.rotateFixed },
     ],
     notes: [{ re: /^\s+password:/, t: '<b>password</b>: change the text between the quotes.' }],
-    cmds: ['kubectl -n workshop rollout restart deployment/echo', 'kubectl -n workshop rollout restart deployment/quotes'],
-    watch: 'While echo restarts, some answers have quotes and some are 502: old echo pods still send the old password.',
+    watch: 'While echo restarts, some answers are 502 and some still work: the old echo pods still send the old password.',
   },
   {
     chapter: 'Scale', title: 'Experiment with CPU and memory', file: '02-deployment.yaml', unlock: ['resources'],
@@ -301,11 +288,10 @@ const STEPS = [
     ],
     notes: [
       { re: /^\s+requests:/, t: '<b>requests</b>: reserved for the pod on its node. Too big, and no node can take it.' },
-      { re: /^\s+limits:/, t: '<b>limits</b>: the ceiling. <code>cpu: 500m</code> is half a CPU, so a 100 ms job takes at least 200 ms. At <code>100m</code> it takes a full second.' },
-      { re: /^\s+memory: 128Mi/, t: '<b>limits.memory</b>: go over it and the kernel kills the container. echo uses 50–90 MB on its own.' },
+      { re: /^\s+limits:/, t: '<b>limits</b>: the ceiling. <code>cpu: 500m</code> means half a CPU.' },
     ],
-    cmds: ['kubectl -n workshop top pods', 'kubectl -n workshop describe pod <pod-name>    # Last State: Terminated, Reason: OOMKilled', 'kubectl -n workshop get events --field-selector reason=FailedScheduling'],
-    watch: 'Each pod shows two bars against its limits: CPU on top, memory below. An OOMKilled pod keeps its name and its restart counter goes up. A pod that fits no node waits above the nodes, and the old pods keep serving meanwhile (maxUnavailable: 0).',
+    cmds: ['kubectl -n workshop top pods'],
+    watch: 'Each pod has two bars: CPU on top, memory below, both against the limit. A pod that fits no node waits above the nodes, while the old pods keep serving.',
   },
   {
     chapter: 'Scale', title: 'Define an SLO', file: '07-slo.yaml', unlock: ['slo'],
@@ -334,12 +320,12 @@ const STEPS = [
       { re: /^\s+replicas:/, t: '<b>replicas: 1</b>: a fixed capacity. However busy it gets, Kubernetes keeps exactly one pod.' },
       { re: /^\s+limits:/, t: '<b>limits.cpu: 500m</b>: each pod may use at most half a CPU. That caps one pod at about 5 of these requests per second.' },
     ],
-    watch: 'In the SLO panel the p95 line climbs over the dashed 500 ms line, and “still waiting” requests pile up. The pod’s CPU bar is pinned at its limit.',
+    watch: 'In the SLO panel the p95 line climbs over the dashed 500 ms line. The pod’s CPU bar is pinned at its limit.',
   },
   {
     chapter: 'Scale', title: 'Meet the SLO with an HPA', file: '05-hpa.yaml', unlock: ['hpa'],
     intro: `<p>Same load, but now a <b>HorizontalPodAutoscaler</b> chooses <code>replicas</code>, based on CPU measured as a percentage of <code>resources.requests.cpu</code>.</p>
-      <p>Apply the HPA, then start the <b>SLO load test</b> again. Usually it starts the same way, with 1 pod and latency climbing. Then CPU passes the 50% target, the HPA adds pods, the queue drains and the SLO turns green. (If the pod was still busy from the last test, the HPA may add pods before the load even starts, and the SLO stays green throughout.) Compare both runs at the bottom of the SLO panel.</p>`,
+      <p>Apply the HPA, then start the <b>SLO load test</b> again. It starts the same way, with 1 pod and latency climbing. Then CPU passes the 50% target, the HPA adds pods, the queue drains and the SLO turns green. Compare both runs at the bottom of the SLO panel.</p>`,
     tasks: [
       { t: 'Apply the HPA', ok: (s) => s.hpas.length > 0 },
       { t: 'Run the SLO load test with the HPA', ok: () => !!S.flags.sloLoadHpa },
@@ -352,10 +338,10 @@ const STEPS = [
       { re: /averageUtilization:/, t: '<b>averageUtilization: 50</b>: aim for 50% of the 100m CPU request per pod, leaving headroom before latency suffers.' },
       { re: /stabilizationWindowSeconds:/, t: '<b>stabilizationWindowSeconds</b>: wait this long before scaling <i>down</i>, to avoid flapping (default 300 s).' },
     ],
-    watch: 'Autoscaling chart: CPU (orange) rises above the dashed target, then pods (green) step up. Metrics lag 15–60 s on a real cluster, which is why the SLO is broken for a while first.',
+    watch: 'Autoscaling chart: CPU (orange) rises above the dashed target, then pods (green) step up, after a delay.',
   },
   {
-    chapter: 'Bonus', title: 'Debug a broken Service', file: 'extras/broken-selector.yaml', unlock: ['all'],
+    chapter: 'Bonus', title: 'Debug a broken Service', file: 'extras/broken-selector.yaml',
     intro: `<p>Apply this Service and send it a request (pick <code>echo-broken</code> in the Traffic panel). It fails. Find out why in the YAML, fix it and apply again.</p>`,
     tasks: [
       { t: 'Apply the broken Service', ok: (s) => !!svc(s, 'echo-broken') },
@@ -365,35 +351,23 @@ const STEPS = [
     watch: 'A Service with zero endpoints is drawn in red.',
   },
   {
-    chapter: 'Bonus', title: 'Lock it down with a NetworkPolicy', file: '06-networkpolicy.yaml', unlock: ['all'],
-    intro: `<p>Only pods labelled <code>role: frontend</code> (and the playground) may reach echo. Test from a client pod:</p>
-      <p><code>kubectl apply -f manifests/extras/curl-client.yaml</code><br><code>kubectl -n workshop exec curl -- curl -s -m 3 http://echo</code><br>then remove the label with <code>kubectl -n workshop label pod curl role-</code> and try again.</p>`,
-    tasks: [{ t: 'Apply the NetworkPolicy', ok: (s) => s.netpols.length > 0 }],
-    notes: [
-      { re: /podSelector:/, t: '<b>podSelector</b>: which pods this policy protects.' },
-      { re: /ingress:/, t: '<b>ingress.from</b>: who may connect. Once a policy selects a pod, everything not listed is denied.' },
-    ],
-    watch: 'Needs a network plugin that enforces policies (kind does).',
-  },
-  {
     chapter: 'Challenge', title: 'The cheapest setup that meets the SLO', file: '02-deployment.yaml', unlock: ['challenge', 'resources', 'hpa', 'slo'],
-    intro: `<p>Final challenge. Everyone in the room gets the same 4-minute load: requests to <code>/work?ms=50</code>, quiet at first, ramping up to a peak of 30 per second, then quiet again. Your job: <b>meet the SLO for the least money</b>.</p>
-      <ul><li><b>Pass</b>: over the whole run, p95 latency ≤ 500 ms and at most 1% errors: the same promise as your SLO from step 17.</li>
-      <li><b>Cost</b>: you pay for what you <i>reserve</i>, not what you use. Every pod behind Service echo is billed for each second it sits on a node, at max(request, limit): $0.04 per vCPU-hour, $0.005 per GiB-hour. A container without a limit is billed like a whole node.</li>
-      <li><b>Cap</b>: at most 2 vCPU reserved at any moment, and no changes during the run (the HPA may scale, you may not).</li></ul>
-      <p>Your knobs: <code>replicas</code> and the <code>resources</code> block here, and the HPA in <code>05-hpa.yaml</code> (min, max, target, scaling behaviour), or no HPA at all. Apply, wait until the pods are ready, press <b>Run the challenge</b>. Then try to beat yourself. The cheapest passing run in the room wins.</p>`,
+    intro: `<p>Everyone in the room gets the same 4-minute load: quiet, a 2-minute ramp up to 30 requests/s, then quiet again. <b>Meet the SLO for the least money.</b></p>
+      <ul><li><b>Pass</b>: p95 ≤ 500 ms and at most 1% errors, over the whole run.</li>
+      <li><b>Cost</b>: you pay for what you reserve. Each pod, for every second it exists, at the larger of its request and its limit.</li>
+      <li><b>Rules</b>: at most 2 vCPU reserved at a time, and no changes during the run (the HPA may scale).</li></ul>
+      <p>Tune <code>replicas</code> and <code>resources</code> here, and the HPA in <code>05-hpa.yaml</code>. Apply, wait for ready pods, press <b>Run the challenge</b>. The cheapest pass in the room wins.</p>`,
     tasks: [
       { t: 'Finish a challenge run', ok: () => !!S.flags.chRan },
       { t: 'Pass the SLO', ok: () => !!S.flags.chPass },
       { t: 'Pass for under $50/month: fixed replicas can’t, a well-tuned HPA can', ok: () => !!S.flags.chCheap },
     ],
     notes: [
-      { re: /^\s+replicas:/, t: '<b>replicas</b>: fixed capacity, billed all 4 minutes. Ignored while an HPA manages echo.' },
-      { re: /^\s+requests:/, t: '<b>requests</b>: the HPA’s percentages are of <code>requests.cpu</code>. A smaller request makes the same load look busier.' },
-      { re: /^\s+limits:/, t: '<b>limits.cpu</b>: how fast one pod works. Each request is 50 ms of CPU; one pod handles one request at a time, so more than 1 CPU is wasted. You pay for the larger of request and limit.' },
-      { re: /^\s+memory: 128Mi/, t: '<b>limits.memory</b>: cheap, but too low and the pod is OOMKilled, and errors fail the SLO.' },
+      { re: /^\s+replicas:/, t: '<b>replicas</b>: fixed capacity, paid for all 4 minutes. Ignored while an HPA manages echo.' },
+      { re: /^\s+requests:/, t: '<b>requests.cpu</b>: the HPA’s percentages are measured against this.' },
+      { re: /^\s+limits:/, t: '<b>limits.cpu</b>: how fast one pod works through its requests. Above 1000m it doesn’t help: a pod handles one request at a time.' },
     ],
-    watch: 'The Challenge panel bills you live: reserved vCPU against the cap, the cost so far, and the latency so far. Each finished run is added to your attempts, with the setup you used.',
+    watch: 'The Challenge panel shows your bill and your latency live. Each finished run goes into your attempts table.',
   },
 ];
 
@@ -812,6 +786,7 @@ async function refresh() {
     render();
     if (S.tab === 'live' && ++liveTick % 3 === 0) loadLive();
   } catch {
+    $('#chip-mode').hidden = false;
     $('#chip-mode').textContent = 'disconnected';
     $('#chip-mode').className = 'chip warn';
   } finally {
@@ -822,7 +797,7 @@ async function refresh() {
 function render() {
   const s = S.state;
   const l = s.load;
-  if (l && l.done > 100) { flag('loadRan'); if (l.opts.keepAlive) flag('keepAliveRan'); }
+  if (l && l.done > 100) flag('loadRan');
   trackSlo(s);
   noticeChanges(s);
   const sec = (s.secrets || []).find((x) => x.name === 'quotes-secret');
@@ -874,19 +849,17 @@ function external(what) {
 
 function renderHeader(s) {
   const c = s.cluster;
-  $('#chip-context').textContent = `context: ${c.context}`;
-  $('#chip-mode').textContent = c.mock ? 'simulator' : c.inCluster ? 'running in-cluster' : 'via kubeconfig';
-  $('#chip-mode').className = `chip ${c.mock ? 'warn' : 'ok'}`;
-  $('#chip-version').textContent = c.version || '';
-  $('#chip-metrics').textContent = s.metricsAvailable ? 'metrics ✓' : 'metrics-server missing';
-  $('#chip-metrics').className = `chip ${s.metricsAvailable ? 'ok' : 'warn'}`;
+  // only say something when it matters: the simulator, or missing metrics
+  $('#chip-mode').hidden = !c.mock;
+  $('#chip-mode').textContent = 'simulator';
+  $('#chip-mode').className = 'chip warn';
+  $('#chip-metrics').hidden = !!s.metricsAvailable;
   const sel = $('#ns-select');
   const list = [...new Set([...s.namespaces, S.ns])];
   if (sel.dataset.list !== list.join()) {
     sel.innerHTML = list.map((n) => `<option ${n === S.ns ? 'selected' : ''}>${esc(n)}</option>`).join('');
     sel.dataset.list = list.join();
   }
-  $('#traffic-route').textContent = c.inCluster ? 'straight through kube-proxy' : c.mock ? 'simulated' : 'via the API server’s proxy';
 }
 $('#ns-select').addEventListener('change', (e) => {
   S.ns = e.target.value;
@@ -1032,7 +1005,6 @@ $('#svc-row').addEventListener('click', (e) => {
   if (!el || !has('request')) return;
   S.selectedSvc = el.dataset.svc;
   $('#svc-select').value = S.selectedSvc;
-  renderPorts();
   render();
 });
 $('#nodes').addEventListener('click', (e) => {
@@ -1060,7 +1032,6 @@ function renderDrawer() {
       <dt>node</dt><dd>${esc(p.node || '—')}</dd>
       <dt>pod IP</dt><dd>${esc(p.ip || '—')}</dd>
       <dt>image</dt><dd>${esc(p.image || '—')}</dd>
-      <dt>version</dt><dd>${esc(p.version || '—')}</dd>
       <dt>owner</dt><dd>${esc(p.replicaset ? `ReplicaSet/${p.replicaset}` : '— (bare pod)')}</dd>
       <dt>restarts</dt><dd>${p.restarts}</dd>
       ${p.message ? `<dt>why</dt><dd class="why">${esc(p.message)}</dd>` : ''}
@@ -1113,7 +1084,6 @@ function renderWorkloads(s) {
   const extras = [];
   if (s.configmaps.length) extras.push(`<div class="tags"><span class="muted small">ConfigMaps:</span>${s.configmaps.map((c) => `<span class="tag" title="${esc(JSON.stringify(c.data, null, 1))}">${esc(c.name)}</span>`).join('')}</div>`);
   if (s.secrets?.length) extras.push(`<div class="tags"><span class="muted small">Secrets:</span>${s.secrets.map((x) => `<span class="tag" title="keys: ${esc(x.keys.join(', '))} (values not shown)">🔒 ${esc(x.name)}</span>`).join('')}</div>`);
-  if (s.netpols.length) extras.push(`<div class="tags"><span class="muted small">NetworkPolicies:</span>${s.netpols.map((n) => `<span class="tag">${esc(n.name)}</span>`).join('')}</div>`);
   const bare = s.pods.filter((p) => !p.replicaset);
   if (bare.length) extras.push(`<div class="tags"><span class="muted small">Bare pods (nobody recreates these):</span>${bare.map((p) => `<span class="tag">${esc(p.name)}</span>`).join('')}</div>`);
   if (s.errors?.length) extras.push(`<div class="banner">${s.errors.map(esc).join('<br>')}</div>`);
@@ -1151,21 +1121,16 @@ function renderTrafficTargets(s) {
     if (!S.selectedSvc || !names.includes(S.selectedSvc)) S.selectedSvc = names.includes('echo') ? 'echo' : names[0];
     sel.innerHTML = names.length ? names.map((n) => `<option ${n === S.selectedSvc ? 'selected' : ''}>${esc(n)}</option>`).join('') : '<option value="">(no services yet)</option>';
     sel.dataset.list = names.join();
-    renderPorts();
   }
 }
-function renderPorts() {
-  const x = S.state?.services.find((v) => v.name === S.selectedSvc);
-  $('#port-select').innerHTML = (x?.ports || []).map((p) => `<option value="${p.port}">${p.port}</option>`).join('');
-}
-$('#svc-select').addEventListener('change', (e) => { S.selectedSvc = e.target.value; renderPorts(); render(); });
-$('#conc').addEventListener('input', (e) => ($('#conc-val').textContent = e.target.value));
+$('#svc-select').addEventListener('change', (e) => { S.selectedSvc = e.target.value; render(); });
 $('#rps').addEventListener('input', (e) => ($('#rps-val').textContent = Number(e.target.value) ? `${e.target.value} req/s` : 'off — as fast as possible'));
 
 function target() {
   let path = $('#path').value.trim() || '/';
   if (!path.startsWith('/')) path = '/' + path;
-  return { ns: S.ns, service: S.selectedSvc, port: Number($('#port-select').value) || 80, path };
+  const port = S.state?.services.find((v) => v.name === S.selectedSvc)?.ports[0]?.port || 80;
+  return { ns: S.ns, service: S.selectedSvc, port, path };
 }
 function curlFor(t) {
   const c = S.state?.cluster;
@@ -1208,20 +1173,19 @@ function trackResponse(t, r) {
 
 $('#btn-slo-preset').addEventListener('click', () => {
   $('#svc-select').value = S.selectedSvc = S.state?.slo?.cfg?.service || 'echo';
-  renderPorts();
   $('#path').value = '/work?ms=100';
-  $('#conc').value = 50; $('#conc-val').textContent = '50';
   $('#rps').value = 8; $('#rps-val').textContent = '8 req/s';
   $('#duration').value = 180;
-  $('#keepalive').checked = false;
   toast('SLO load test set: /work?ms=100 at 8 req/s for 180 s. Press Start load.');
 });
 $('#btn-load').addEventListener('click', async () => {
   const t = target();
   if (!t.service) return toast('Create a Service first', true);
-  const opts = { ...t, concurrency: Number($('#conc').value), durationSec: Number($('#duration').value) || 30, rps: Number($('#rps').value), keepAlive: $('#keepalive').checked };
+  const rps = Number($('#rps').value);
+  // up to 50 requests in flight: enough to overload a pod, not enough to overload a laptop
+  const opts = { ...t, concurrency: rps ? 50 : 20, durationSec: Number($('#duration').value) || 30, rps, keepAlive: false };
   await api('POST', '/api/load', opts);
-  activity(`hey -c ${opts.concurrency} -z ${opts.durationSec}s ${opts.rps ? `-q ${opts.rps / opts.concurrency} ` : ''}${opts.keepAlive ? '' : '-disable-keepalive '}${curlFor(t).replace(/^curl |^kubectl get --raw /, '')}`, 'load started');
+  activity(`load test: ${t.service}${t.path} for ${opts.durationSec} s${rps ? ` at ${rps} req/s` : ''}`, 'started');
   refresh();
 });
 $('#btn-stop').addEventListener('click', async () => { await api('POST', '/api/load/stop'); refresh(); });
@@ -1232,7 +1196,7 @@ function renderLoad(l) {
   if (!l) { $('#load-stats').innerHTML = ''; $('#dist').innerHTML = ''; drawLoadChart(null); return; }
   $('#load-stats').innerHTML = [[l.rps, 'req/s'], [l.p50 ?? '—', 'p50 ms'], [l.p95 ?? '—', 'p95 ms'], [l.errors, 'errors']]
     .map(([v, k]) => `<div class="stat"><b>${v}</b><span>${k}</span></div>`).join('') +
-    `<div class="muted small" style="grid-column:1/-1">${l.running ? '● running' : '■ finished'} · ${l.done} requests in ${l.elapsed.toFixed(0)} s · ${esc(l.opts.path)} ×${l.opts.concurrency}${l.opts.rps ? ` @ ${l.opts.rps} req/s` : ''}${l.opts.keepAlive ? ' · keep-alive' : ''}${l.lastError ? ` · last error: ${esc(l.lastError)}` : ''}</div>`;
+    `<div class="muted small" style="grid-column:1/-1">${l.running ? '● running' : '■ finished'} · ${l.done} requests in ${l.elapsed.toFixed(0)} s · ${esc(l.opts.path)}${l.opts.rps ? ` @ ${l.opts.rps} req/s` : ''}${l.lastError ? ` · last error: ${esc(l.lastError)}` : ''}</div>`;
   const entries = Object.entries(l.perPod).sort((a, b) => b[1] - a[1]);
   const max = Math.max(1, ...entries.map((e) => e[1]));
   const color = (name) => S.state.pods.find((p) => p.name === name)?.color || '#64748b';
@@ -1490,9 +1454,7 @@ function renderChallenge(s) {
         <div><span>p${sp.slo.percentile} so far</span><b class="${run.p95 == null ? '' : pOk ? 'ok-t' : 'bad-t'}">${run.p95 ?? '—'} ms</b></div>
         <div><span>errors</span><b class="${eOk ? '' : 'bad-t'}">${run.errors} / ${run.done}</b></div>
         <div><span>pods · reserved</span><b class="${run.capExceeded ? 'bad-t' : ''}">${run.pods} · ${vcpu(run.cpuM)}</b></div>
-        <div><span>cost so far</span><b>${money(run.cost, 4)}</b></div>
-        <div><span>per month, average</span><b>${money(run.monthlyAvg)}</b></div>
-        <div><span>per month, right now</span><b>${money(run.monthlyNow)}</b></div>
+        <div><span>cost per month</span><b>${money(run.monthlyAvg)}</b></div>
       </div>
       ${run.edited ? '<div class="banner">The setup changed during the run: this run will not count.</div>' : ''}`;
   } else $('#ch-live').innerHTML = '';

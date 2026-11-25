@@ -11,10 +11,8 @@
   <header class="topbar">
     <div class="brand"><span class="helm">⎈</span> K8s Playground</div>
     <div class="chips">
-      <span class="chip" id="chip-context" title="kube context">…</span>
-      <span class="chip" id="chip-mode">…</span>
-      <span class="chip" id="chip-version">…</span>
-      <span class="chip" id="chip-metrics">metrics …</span>
+      <span class="chip warn" id="chip-mode" hidden></span>
+      <span class="chip warn" id="chip-metrics" hidden title="CPU bars and autoscaling need metrics-server">metrics-server missing</span>
     </div>
     <label class="ns" id="ns-wrap" hidden>namespace
       <select id="ns-select"></select>
@@ -114,15 +112,10 @@
       </div>
 
       <div class="card gated" data-feature="request" hidden>
-        <div class="card-h"><h2>Traffic</h2><span class="muted small" id="traffic-route"></span></div>
-        <div class="row gap">
-          <label class="field grow">service
-            <select id="svc-select"></select>
-          </label>
-          <label class="field w90">port
-            <select id="port-select"></select>
-          </label>
-        </div>
+        <div class="card-h"><h2>Traffic</h2></div>
+        <label class="field">service
+          <select id="svc-select"></select>
+        </label>
         <label class="field">path
           <input id="path" value="/" class="mono" />
         </label>
@@ -136,17 +129,13 @@
         <div class="gated" data-feature="load" hidden>
           <div class="sub-h">Load generator</div>
           <div class="row gap">
-            <label class="field grow">max in flight: <b id="conc-val">20</b>
-              <input type="range" id="conc" min="1" max="100" value="20" />
+            <label class="field grow">rate: <b id="rps-val">off — as fast as possible</b>
+              <input type="range" id="rps" min="0" max="50" value="0" />
             </label>
             <label class="field w90">seconds
               <input type="number" id="duration" min="1" max="600" value="30" />
             </label>
           </div>
-          <label class="field">rate limit: <b id="rps-val">off — as fast as possible</b>
-            <input type="range" id="rps" min="0" max="50" value="0" />
-          </label>
-          <label class="check"><input type="checkbox" id="keepalive" /> reuse connections (keep-alive)</label>
           <div class="row gap">
             <button class="btn primary" id="btn-load">Start load</button>
             <button class="btn ghost" id="btn-stop" disabled>Stop</button>

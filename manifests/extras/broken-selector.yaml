@@ -1,5 +1,4 @@
-# Debugging exercise: this Service selects nothing. Why does calling it fail?
-# (Look at the endpoints in the network view, then fix the selector.)
+# Debugging exercise: calling this Service fails. Why?
 apiVersion: v1
 kind: Service
 metadata:
