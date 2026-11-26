@@ -71,6 +71,9 @@ the pod waits forever. Then put the original values back.
 
 ❓ Why is CPU slowed down but memory killed? *(Memory already in use can't be taken back.)*
 
+❓ Can a pod be slowed down even below its CPU limit? *(Yes, when the node is busy: only the request is
+guaranteed. Busy neighbours share the CPU in proportion to their requests.)*
+
 **17. Define an SLO.** Apply `07-slo.yaml`: 95% of requests within 500 ms.
 
 **18. Break the SLO with fixed replicas.** Set `replicas: 1`, Apply, run **the SLO load test**. It turns red.

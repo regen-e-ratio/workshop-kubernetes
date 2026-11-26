@@ -107,7 +107,8 @@ input[type=range] { width: 100%; accent-color: var(--accent); }
 .code-editor { --lh: 21px; --pad: 10px; display: grid; grid-template-columns: 46px minmax(0, 1fr); border: 1px solid var(--line); border-radius: 8px; background: #0a0f1e; overflow: hidden; }
 .code-editor:focus-within { border-color: #3a5fd0; }
 .gutter { overflow: hidden; border-right: 1px solid #1b2440; background: #0c1222; position: relative; }
-.gutter-inner { padding: var(--pad) 0; will-change: transform; }
+/* absolute, so a long file's line numbers can't stretch the editor: its height comes from the textarea alone */
+.gutter-inner { position: absolute; top: 0; left: 0; right: 0; padding: var(--pad) 0; will-change: transform; }
 .gutter .g { height: var(--lh); line-height: var(--lh); font-family: var(--mono); font-size: 11px; color: #4b5878; text-align: right; padding-right: 8px; border-left: 3px solid transparent; display: flex; align-items: center; justify-content: flex-end; }
 .gutter .g.chg { border-left-color: var(--warn); color: #fcd77d; }
 .badge { width: 18px; height: 18px; border-radius: 50%; background: var(--accent); color: #fff; border: 0; font-size: 10.5px; font-weight: 800; display: inline-grid; place-items: center; cursor: pointer; padding: 0; flex: none; }

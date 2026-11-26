@@ -273,8 +273,9 @@ const STEPS = [
   {
     chapter: 'Scale', title: 'Experiment with CPU and memory', file: '02-deployment.yaml', unlock: ['resources'],
     intro: `<p>Each container states the CPU and memory it needs, under <code>resources</code>:</p>
-      <ul><li><b>requests</b>: what the scheduler reserves. A pod only goes on a node where its requests fit.</li>
-      <li><b>limits</b>: the most it may use, enforced by the kernel. Over the <b>CPU</b> limit, a container is slowed down (throttled). Over the <b>memory</b> limit, it is killed (OOMKilled): memory can’t be taken back.</li></ul>
+      <ul><li><b>requests</b>: what the scheduler reserves, and the only part that is guaranteed. A pod only goes on a node where its requests fit.</li>
+      <li><b>limits</b>: the most it may use. Over the <b>CPU</b> limit, a container is slowed down (throttled). Over the <b>memory</b> limit, it is killed (OOMKilled): memory can’t be taken back.</li>
+      <li>Between the two, a container gets whatever CPU the node has spare. When other pods on the same node are busy too, they share the CPU in proportion to their requests, so a container can be slowed down <i>below</i> its limit.</li></ul>
       <p>Try all three. Each experiment is an edit to the <code>resources</code> block plus Apply, or a request from the Traffic panel:</p>
       <ol><li><b>CPU</b>: send <code>/work?ms=100</code> (100 ms of CPU) and note <code>tookMs</code>. Set <code>limits.cpu: 100m</code>, apply, and send it again.</li>
       <li><b>Memory</b>: send <code>/alloc?mb=30</code>, which fits. Then <code>/alloc?mb=200</code>, far past the 128Mi limit. The kernel kills the container, sometimes just after the answer got out.</li>
@@ -287,7 +288,7 @@ const STEPS = [
       { t: 'Back to the original values: all pods ready', ok: (s) => { const d = dep(s); const r = d?.res; return !!r && r.cpuReqM === 100 && r.cpuLimM === 500 && Math.round(r.memReqMi) === 32 && Math.round(r.memLimMi) === 128 && d.updated === d.replicas && d.ready >= d.replicas; } },
     ],
     notes: [
-      { re: /^\s+requests:/, t: '<b>requests</b>: reserved for the pod on its node. Too big, and no node can take it.' },
+      { re: /^\s+requests:/, t: '<b>requests</b>: reserved and guaranteed for the pod on its node. Too big, and no node can take it.' },
       { re: /^\s+limits:/, t: '<b>limits</b>: the ceiling. <code>cpu: 500m</code> means half a CPU.' },
     ],
     cmds: ['kubectl -n workshop top pods'],
