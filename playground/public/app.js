@@ -125,12 +125,15 @@ const STEPS = [
   {
     chapter: 'Network', title: 'Call the Service', unlock: ['request'],
     intro: `<p>In the <b>Traffic</b> panel, press <b>Send 1 request</b> a few times. You call the Service, not a pod. Each answer says which pod handled it.</p>
-      <p>Inside the cluster this Service is reachable at <code>http://echo.workshop.svc.cluster.local</code>: cluster DNS gives every Service a name.</p>`,
+      <p>How does the Service choose a pod?</p>
+      <ol><li><b>DNS</b> turns the name <code>echo</code> into the Service’s virtual IP: the address in its box on the right. No machine actually has that IP.</li>
+      <li>On every node, <b>kube-proxy</b> keeps a list of the Service’s <i>endpoints</i>, the IPs of its ready pods (the wires), and turns it into network rules.</li>
+      <li>When a request goes to the virtual IP, those rules send it to <b>one ready pod, picked at random</b>. Every new connection is a new pick, so different pods answer.</li></ol>`,
     tasks: [
       { t: 'Send a request', ok: () => (S.flags.answeredBy || []).length > 0 },
       { t: 'Get answers from at least 2 different pods', ok: () => (S.flags.answeredBy || []).length >= 2 },
     ],
-    watch: 'A dot travels along the wire to the pod that answered.',
+    watch: 'A dot travels along the wire to the pod that answered. A pod that isn’t ready has no wire, so it gets no requests.',
   },
   {
     chapter: 'Network', title: 'Reach it from your laptop', file: '04-service-nodeport.yaml', unlock: ['nodeport'],

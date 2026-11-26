@@ -25,6 +25,9 @@ kubectl label namespace workshop owner=your-name
 
 **5. Call the Service.** Press **Send 1 request** a few times. Different pods answer.
 
+❓ How does the Service choose a pod? *(kube-proxy on every node sends each new connection to a ready pod, picked
+at random.)*
+
 **6. Reach it from your laptop.** Apply `04-service-nodeport.yaml`, then:
 ```bash
 curl http://localhost:30080          # Windows: curl.exe http://localhost:30080
